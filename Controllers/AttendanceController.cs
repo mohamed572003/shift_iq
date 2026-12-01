@@ -1,0 +1,583 @@
+﻿
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.SqlClient;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Hosting;
+using ShiftIQ.API.Data;
+using shiftIQ.API.DTOs;
+using ShiftIQ.API.Models;
+using System.Data;
+
+namespace shiftIQ.API.Controllers
+{
+    [ApiController]
+    [Route("api/[controller]")]
+    public class AttendanceController : ControllerBase
+    {
+        private readonly AppDbContext _db;
+        private readonly IWebHostEnvironment _env;
+
+        // Temporary employee identity for local testing
+        private const int DemoEmployeeId = 1;
+
+        private static readonly TimeZoneInfo WorkTimeZone =
+            TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
+
+        public AttendanceController(
+            AppDbContext db,
+            IWebHostEnvironment env)
+        {
+            _db = db;
+            _env = env;
+        }
+
+        // Convert UTC to Egypt local time
+        private static DateTime ToLocal(DateTime utc)
+        {
+            return TimeZoneInfo.ConvertTimeFromUtc(
+                DateTime.SpecifyKind(utc, DateTimeKind.Utc),
+                WorkTimeZone);
+        }
+
+        // Convert local time to UTC
+        private static DateTime ToUtc(DateTime local)
+        {
+            return TimeZoneInfo.ConvertTimeToUtc(
+                DateTime.SpecifyKind(local, DateTimeKind.Unspecified),
+                WorkTimeZone);
+        }
+
+        // Calculate distance between GPS coordinates
+        private static double CalculateDistance(
+            double lat1, double lon1,
+            double lat2, double lon2)
+        {
+            const double EarthRadiusMeters = 6371000;
+
+            double lat1Rad = lat1 * Math.PI / 180;
+            double lat2Rad = lat2 * Math.PI / 180;
+
+            double deltaLat = (lat2 - lat1) * Math.PI / 180;
+            double deltaLon = (lon2 - lon1) * Math.PI / 180;
+
+            double a =
+                Math.Sin(deltaLat / 2) * Math.Sin(deltaLat / 2) +
+                Math.Cos(lat1Rad) * Math.Cos(lat2Rad) *
+                Math.Sin(deltaLon / 2) * Math.Sin(deltaLon / 2);
+
+            a = Math.Clamp(a, 0, 1);
+
+            double c = 2 * Math.Atan2(
+                Math.Sqrt(a), Math.Sqrt(1 - a));
+
+            return EarthRadiusMeters * c;
+        }
+
+        // Calculate shift start, including overnight shifts
+        private static DateTime GetShiftStart(
+            DateTime localTime, Shift shift)
+        {
+            var start = localTime.Date.Add(shift.StartTime);
+
+            if (shift.StartTime > shift.EndTime &&
+                localTime.TimeOfDay <= shift.EndTime)
+            {
+                start = start.AddDays(-1);
+            }
+
+            return start;
+        }
+
+        // Calculate shift end
+        private static DateTime GetShiftEnd(
+            DateTime shiftStart, Shift shift)
+        {
+            var end = shiftStart.Date.Add(shift.EndTime);
+
+            if (shift.StartTime > shift.EndTime)
+            {
+                end = end.AddDays(1);
+            }
+
+            return end;
+        }
+
+        // Temporary employee scope for local testing
+        private IQueryable<Attendance> MyAttendance()
+        {
+            return _db.Attendances.Where(a =>
+                _db.ShiftAssignments.Any(s =>
+                    s.AssignmentId == a.ShiftAssignmentId &&
+                    s.EmployeeId == DemoEmployeeId));
+        }
+
+        // Restore UTC information after reading datetime2
+        private static Attendance MarkUtc(
+            Attendance record)
+        {
+            record.CheckInAt = DateTime.SpecifyKind(
+                record.CheckInAt, DateTimeKind.Utc);
+
+            if (record.CheckOutAt.HasValue)
+            {
+                record.CheckOutAt = DateTime.SpecifyKind(
+                    record.CheckOutAt.Value, DateTimeKind.Utc);
+            }
+
+            return record;
+        }
+
+        // Detect SQL Server deadlocks
+        private static bool IsDeadlock(Exception exception)
+        {
+            for (Exception? current = exception;
+                current != null;
+                current = current.InnerException)
+            {
+                if (current is SqlException sql &&
+                    sql.Number == 1205)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // POST: api/Attendance/check-in
+        [HttpPost("check-in")]
+        public async Task<IActionResult> CheckIn(
+            [FromBody] CheckInRequest request)
+        {
+            // Demo endpoints must not run in production
+            if (!_env.IsDevelopment())
+                return NotFound();
+
+            if (request.EmployeeId != DemoEmployeeId)
+            {
+                return StatusCode(403, new
+                {
+                    message = "Employee is not allowed."
+                });
+            }
+
+            var now = DateTime.UtcNow;
+            var localNow = ToLocal(now);
+
+            // Temporary QR validation
+            if (request.QrToken != "TEST-QR-001")
+            {
+                return Unauthorized(new
+                {
+                    message = "Invalid QR token."
+                });
+            }
+
+            // Temporary device validation
+            if (request.DeviceId != "TEST-DEVICE-001")
+            {
+                return Unauthorized(new
+                {
+                    message = "Device is not trusted."
+                });
+            }
+
+            // GPS accuracy validation
+            if (request.AccuracyMeters > 100)
+            {
+                return BadRequest(new
+                {
+                    message = "GPS accuracy is too low. Please retry."
+                });
+            }
+
+            try
+            {
+                await using var transaction =
+                    await _db.Database.BeginTransactionAsync(
+                        IsolationLevel.Serializable);
+
+                // Read employee, assignment, shift and branch
+                var data = await (
+                    from assignment in _db.ShiftAssignments
+                    join employee in _db.Employees
+                        on assignment.EmployeeId
+                        equals employee.EmployeeId
+                    join shift in _db.Shifts
+                        on assignment.ShiftId
+                        equals shift.ShiftId
+                    join department in _db.Departments
+                        on employee.DepartmentId
+                        equals department.DepartmentId
+                    join branch in _db.Branches
+                        on department.BranchId
+                        equals branch.BranchId
+                    where assignment.AssignmentId ==
+                          request.ShiftAssignmentId
+                       && employee.EmployeeId ==
+                          DemoEmployeeId
+                    select new
+                    {
+                        Assignment = assignment,
+                        Employee = employee,
+                        Shift = shift,
+                        Branch = branch
+                    })
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync();
+
+                if (data == null)
+                {
+                    return NotFound(new
+                    {
+                        message = "Employee or shift assignment not found."
+                    });
+                }
+
+                // Validate employee, shift and company
+                if (data.Employee.Status != "Active" ||
+                    !data.Shift.IsActive ||
+                    !data.Branch.IsActive ||
+                    data.Shift.CompanyId != data.Branch.CompanyId)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Employee, shift or branch is invalid."
+                    });
+                }
+
+                // Calculate shift period
+                var shiftStart =
+                    GetShiftStart(localNow, data.Shift);
+
+                var shiftEnd =
+                    GetShiftEnd(shiftStart, data.Shift);
+
+                // Validate assignment dates
+                if (shiftStart.Date <
+                    data.Assignment.EffectiveFrom.Date ||
+                    (data.Assignment.EffectiveTo.HasValue &&
+                     shiftStart.Date >
+                     data.Assignment.EffectiveTo.Value.Date))
+                {
+                    return BadRequest(new
+                    {
+                        message = "Shift assignment is not effective."
+                    });
+                }
+
+                // Validate shift time
+                if (localNow < shiftStart ||
+                    localNow > shiftEnd)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Check-in is outside the scheduled shift."
+                    });
+                }
+
+                // Calculate distance from actual branch
+                double distance = CalculateDistance(
+                    request.Latitude,
+                    request.Longitude,
+                    (double)data.Branch.Latitude,
+                    (double)data.Branch.Longitude);
+
+                if (distance >
+                    (double)data.Branch.GeofenceRadiusMeters)
+                {
+                    return BadRequest(new
+                    {
+                        message = "You are outside the allowed branch location.",
+                        distanceMeters = Math.Round(distance, 2),
+                        allowedRadiusMeters =
+                            data.Branch.GeofenceRadiusMeters
+                    });
+                }
+
+                // Prevent duplicate check-in for this shift occurrence
+                var startUtc = ToUtc(shiftStart);
+
+                var nextStartUtc =
+                    ToUtc(shiftStart.AddDays(1));
+
+                bool alreadyExists =
+                    await _db.Attendances.AnyAsync(a =>
+                        a.ShiftAssignmentId ==
+                            request.ShiftAssignmentId &&
+                        a.CheckInAt >= startUtc &&
+                        a.CheckInAt < nextStartUtc);
+
+                if (alreadyExists)
+                {
+                    return Conflict(new
+                    {
+                        message = "Attendance already recorded for this shift today."
+                    });
+                }
+
+                // Calculate On Time or Late
+                var allowedTime = shiftStart.AddMinutes(
+                    data.Shift.GracePeriodMinutes);
+
+                string status;
+
+                if (localNow > allowedTime)
+                {
+                    status = "Late";
+                }
+                else
+                {
+                    status = "On Time";
+                }
+
+                // Create attendance record
+                var attendance = new Attendance
+                {
+                    ShiftAssignmentId =
+                        data.Assignment.AssignmentId,
+
+                    CheckInAt = now,
+                    CheckOutAt = null,
+
+                    CheckInLatitude =
+                        (decimal)request.Latitude,
+
+                    CheckInLongitude =
+                        (decimal)request.Longitude,
+
+                    GpsAccuracyM =
+                        (decimal)request.AccuracyMeters,
+
+                    Status = status,
+                    VerificationStatus = "Pending"
+                };
+
+                // Save to SQL Server
+                _db.Attendances.Add(attendance);
+
+                await _db.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+
+                return Ok(new
+                {
+                    message = "Check-in recorded successfully in database.",
+                    distanceMeters = Math.Round(distance, 2),
+                    attendance
+                });
+            }
+            catch (Exception ex) when (IsDeadlock(ex))
+            {
+                return StatusCode(503, new
+                {
+                    message = "Database is busy. Please retry."
+                });
+            }
+        }
+
+        // POST: api/Attendance/check-out
+        [HttpPost("check-out")]
+        public async Task<IActionResult> CheckOut(
+            [FromBody] CheckOutRequest request)
+        {
+            if (!_env.IsDevelopment())
+                return NotFound();
+
+            try
+            {
+                await using var transaction =
+                    await _db.Database.BeginTransactionAsync(
+                        IsolationLevel.Serializable);
+
+                var attendance = await MyAttendance()
+                    .Where(a =>
+                        a.ShiftAssignmentId ==
+                        request.ShiftAssignmentId)
+                    .OrderByDescending(a => a.CheckInAt)
+                    .ThenByDescending(a => a.AttendanceId)
+                    .FirstOrDefaultAsync();
+
+                if (attendance == null)
+                {
+                    return NotFound(new
+                    {
+                        message = "No check-in record found."
+                    });
+                }
+
+                if (attendance.CheckOutAt.HasValue)
+                {
+                    return Conflict(new
+                    {
+                        message = "Check-out already recorded."
+                    });
+                }
+
+                var shift = await (
+                    from assignment in _db.ShiftAssignments
+                    join s in _db.Shifts
+                        on assignment.ShiftId equals s.ShiftId
+                    where assignment.AssignmentId ==
+                          request.ShiftAssignmentId
+                    select s)
+                    .FirstOrDefaultAsync();
+
+                if (shift == null)
+                {
+                    return NotFound(new
+                    {
+                        message = "Shift not found."
+                    });
+                }
+
+                var now = DateTime.UtcNow;
+
+                if (now <= attendance.CheckInAt)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Check-out must be after check-in."
+                    });
+                }
+
+                var shiftStart = GetShiftStart(
+                    ToLocal(attendance.CheckInAt), shift);
+
+                // Do not close an old missing checkout
+                // after the next shift occurrence starts
+                if (ToLocal(now) >= shiftStart.AddDays(1))
+                {
+                    return Conflict(new
+                    {
+                        message = "Old attendance requires a correction request."
+                    });
+                }
+
+                attendance.CheckOutAt = now;
+
+                await _db.SaveChangesAsync();
+
+                await transaction.CommitAsync();
+
+                return Ok(new
+                {
+                    message = "Check-out recorded successfully in database.",
+                    attendance = MarkUtc(attendance)
+                });
+            }
+            catch (Exception ex) when (IsDeadlock(ex))
+            {
+                return StatusCode(503, new
+                {
+                    message = "Database is busy. Please retry."
+                });
+            }
+        }
+
+        // GET: api/Attendance/history
+        [HttpGet("history")]
+        public async Task<IActionResult> GetAttendanceHistory()
+        {
+            if (!_env.IsDevelopment())
+                return NotFound();
+
+            var records = await MyAttendance()
+                .AsNoTracking()
+                .OrderByDescending(a => a.CheckInAt)
+                .ToListAsync();
+
+            records.ForEach(a => MarkUtc(a));
+
+            return Ok(records);
+        }
+
+        // GET: api/Attendance/missing-checkouts
+        [HttpGet("missing-checkouts")]
+        public async Task<IActionResult> GetMissingCheckouts()
+        {
+            if (!_env.IsDevelopment())
+                return NotFound();
+
+            var localNow = ToLocal(DateTime.UtcNow);
+
+            var records = await (
+                from attendance in MyAttendance()
+                join assignment in _db.ShiftAssignments
+                    on attendance.ShiftAssignmentId
+                    equals assignment.AssignmentId
+                join shift in _db.Shifts
+                    on assignment.ShiftId equals shift.ShiftId
+                where attendance.CheckOutAt == null
+                select new
+                {
+                    Attendance = attendance,
+                    Shift = shift
+                })
+                .AsNoTracking()
+                .ToListAsync();
+
+            var missingRecords =
+                new List<Attendance>();
+
+            foreach (var item in records)
+            {
+                var localCheckIn =
+                    ToLocal(item.Attendance.CheckInAt);
+
+                var shiftStart =
+                    GetShiftStart(localCheckIn, item.Shift);
+
+                var shiftEnd =
+                    GetShiftEnd(shiftStart, item.Shift);
+
+                if (localNow > shiftEnd)
+                {
+                    missingRecords.Add(
+                        MarkUtc(item.Attendance));
+                }
+            }
+
+            return Ok(missingRecords
+                .OrderByDescending(a => a.CheckInAt)
+                .ToList());
+        }
+
+        // GET: api/Attendance/{shiftAssignmentId}
+        [HttpGet("{shiftAssignmentId:int}")]
+        public async Task<IActionResult> GetAttendance(
+            int shiftAssignmentId)
+        {
+            if (!_env.IsDevelopment())
+                return NotFound();
+
+            if (shiftAssignmentId <= 0)
+            {
+                return BadRequest(new
+                {
+                    message = "Invalid shift assignment ID."
+                });
+            }
+
+            var attendance = await MyAttendance()
+                .AsNoTracking()
+                .Where(a =>
+                    a.ShiftAssignmentId == shiftAssignmentId)
+                .OrderByDescending(a => a.CheckInAt)
+                .ThenByDescending(a => a.AttendanceId)
+                .FirstOrDefaultAsync();
+
+            if (attendance == null)
+            {
+                return NotFound(new
+                {
+                    message = "No attendance record found."
+                });
+            }
+
+            return Ok(MarkUtc(attendance));
+        }
+    }
+}
+
