@@ -1,8 +1,12 @@
 
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi;
 using ShiftIQ.API.Data;
+using ShiftIQ.API.Services;
+using System.Security.Claims;
 using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -13,8 +17,54 @@ builder.Services.AddDbContext<AppDbContext>(options =>
         builder.Configuration.GetConnectionString("DefaultConnection")
     ));
 
-// OpenAPI and Controllers
-builder.Services.AddOpenApi();
+// Employee Service
+builder.Services.AddScoped<EmployeeService>();
+
+// OpenAPI with JWT Bearer support
+builder.Services.AddOpenApi(options =>
+{
+    options.AddDocumentTransformer((document, context, cancellationToken) =>
+    {
+        document.Components ??= new OpenApiComponents();
+
+        document.Components.SecuritySchemes ??=
+            new Dictionary<string, IOpenApiSecurityScheme>();
+
+        document.Components.SecuritySchemes["Bearer"] =
+            new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.Http,
+                Scheme = "bearer",
+                BearerFormat = "JWT",
+                Description = "Enter your JWT token."
+            };
+
+        return Task.CompletedTask;
+    });
+
+    options.AddOperationTransformer((operation, context, cancellationToken) =>
+    {
+        var metadata = context.Description
+            .ActionDescriptor.EndpointMetadata;
+
+        if (metadata.OfType<IAuthorizeData>().Any() &&
+            !metadata.OfType<IAllowAnonymous>().Any())
+        {
+            operation.Security ??=
+                new List<OpenApiSecurityRequirement>();
+
+            operation.Security.Add(
+                new OpenApiSecurityRequirement
+                {
+                    [new OpenApiSecuritySchemeReference(
+                        "Bearer", context.Document)] = new List<string>()
+                });
+        }
+
+        return Task.CompletedTask;
+    });
+});
+
 builder.Services.AddControllers();
 
 // JWT Settings
@@ -47,6 +97,77 @@ builder.Services
             ),
 
             ClockSkew = TimeSpan.Zero
+        };
+
+        // Validate current user permissions against the database
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                var principal = context.Principal;
+
+                var userIdClaim =
+                    principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                    ?? principal?.FindFirst("sub")?.Value;
+
+                var roleIdClaim =
+                    principal?.FindFirst("roleId")?.Value;
+
+                var companyIdClaim =
+                    principal?.FindFirst("companyId")?.Value;
+
+                var roleNameClaim =
+                    principal?.FindFirst(ClaimTypes.Role)?.Value;
+
+                if (!int.TryParse(userIdClaim, out var userId) ||
+                    !int.TryParse(roleIdClaim, out var roleId) ||
+                    !int.TryParse(companyIdClaim, out var companyId))
+                {
+                    context.Fail("Invalid token claims.");
+                    return;
+                }
+
+                var db = context.HttpContext.RequestServices
+                    .GetRequiredService<AppDbContext>();
+
+                var user = await db.Users
+                    .AsNoTracking()
+                    .Include(u => u.Role)
+                    .FirstOrDefaultAsync(
+                        u => u.UserId == userId,
+                        context.HttpContext.RequestAborted
+                    );
+
+                if (user == null)
+                {
+                    context.Fail("User no longer exists.");
+                    return;
+                }
+
+                if (!string.Equals(
+                    user.Status,
+                    "Active",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    context.Fail("Account is inactive.");
+                    return;
+                }
+
+                if (user.RoleId != roleId ||
+                    user.CompanyId != companyId ||
+                    user.Role == null ||
+                    !string.Equals(
+                        user.Role.Name,
+                        roleNameClaim,
+                        StringComparison.Ordinal))
+                {
+                    context.Fail(
+                        "User permissions have changed. Please log in again."
+                    );
+
+                    return;
+                }
+            }
         };
     });
 
