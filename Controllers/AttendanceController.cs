@@ -183,12 +183,27 @@ namespace shiftIQ.API.Controllers
                 });
             }
 
-            // GPS accuracy validation
-            if (request.AccuracyMeters > 100)
+
+            if (!request.Latitude.HasValue ||
+    !request.Longitude.HasValue ||
+    !request.AccuracyMeters.HasValue)
             {
                 return BadRequest(new
                 {
-                    message = "GPS accuracy is too low. Please retry."
+                    message = "GPS location and accuracy are required."
+                });
+            }
+            // GPS accuracy validation
+            const double maxGpsAccuracy = 100;
+
+            if (request.AccuracyMeters.Value > maxGpsAccuracy)
+            {
+                return BadRequest(new
+                {
+                    message = "GPS accuracy is too low. Please retry.",
+                    errorCode = "LOW_GPS_ACCURACY",
+                    accuracyMeters = request.AccuracyMeters.Value,
+                    maxAllowedAccuracyMeters = maxGpsAccuracy
                 });
             }
 
@@ -279,23 +294,24 @@ namespace shiftIQ.API.Controllers
 
                 // Calculate distance from actual branch
                 double distance = CalculateDistance(
-                    request.Latitude,
-                    request.Longitude,
-                    (double)data.Branch.Latitude,
-                    (double)data.Branch.Longitude);
+               request.Latitude.Value,
+               request.Longitude.Value,
+               (double)data.Branch.Latitude,
+               (double)data.Branch.Longitude);
 
-                if (distance >
-                    (double)data.Branch.GeofenceRadiusMeters)
+                double allowedRadius =
+    (double)data.Branch.GeofenceRadiusMeters;
+
+                if (distance > allowedRadius)
                 {
                     return BadRequest(new
                     {
                         message = "You are outside the allowed branch location.",
+                        errorCode = "OUTSIDE_GEOFENCE",
                         distanceMeters = Math.Round(distance, 2),
-                        allowedRadiusMeters =
-                            data.Branch.GeofenceRadiusMeters
+                        allowedRadiusMeters = allowedRadius
                     });
                 }
-
                 // Prevent duplicate check-in for this shift occurrence
                 var startUtc = ToUtc(shiftStart);
 
@@ -342,14 +358,13 @@ namespace shiftIQ.API.Controllers
                     CheckOutAt = null,
 
                     CheckInLatitude =
-                        (decimal)request.Latitude,
+    (decimal)request.Latitude.Value,
 
                     CheckInLongitude =
-                        (decimal)request.Longitude,
+    (decimal)request.Longitude.Value,
 
                     GpsAccuracyM =
-                        (decimal)request.AccuracyMeters,
-
+    (decimal)request.AccuracyMeters.Value,
                     Status = status,
                     VerificationStatus = "Pending"
                 };
