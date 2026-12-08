@@ -1,5 +1,4 @@
-﻿
-using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using Microsoft.AspNetCore.Hosting;
@@ -183,16 +182,16 @@ namespace shiftIQ.API.Controllers
                 });
             }
 
-
             if (!request.Latitude.HasValue ||
-    !request.Longitude.HasValue ||
-    !request.AccuracyMeters.HasValue)
+                !request.Longitude.HasValue ||
+                !request.AccuracyMeters.HasValue)
             {
                 return BadRequest(new
                 {
                     message = "GPS location and accuracy are required."
                 });
             }
+
             // GPS accuracy validation
             const double maxGpsAccuracy = 100;
 
@@ -294,13 +293,13 @@ namespace shiftIQ.API.Controllers
 
                 // Calculate distance from actual branch
                 double distance = CalculateDistance(
-               request.Latitude.Value,
-               request.Longitude.Value,
-               (double)data.Branch.Latitude,
-               (double)data.Branch.Longitude);
+                    request.Latitude.Value,
+                    request.Longitude.Value,
+                    (double)data.Branch.Latitude,
+                    (double)data.Branch.Longitude);
 
                 double allowedRadius =
-    (double)data.Branch.GeofenceRadiusMeters;
+                    (double)data.Branch.GeofenceRadiusMeters;
 
                 if (distance > allowedRadius)
                 {
@@ -312,6 +311,7 @@ namespace shiftIQ.API.Controllers
                         allowedRadiusMeters = allowedRadius
                     });
                 }
+
                 // Prevent duplicate check-in for this shift occurrence
                 var startUtc = ToUtc(shiftStart);
 
@@ -351,29 +351,36 @@ namespace shiftIQ.API.Controllers
                 // Create attendance record
                 var attendance = new Attendance
                 {
-                    ShiftAssignmentId =
-                        data.Assignment.AssignmentId,
-
+                    ShiftAssignmentId = data.Assignment.AssignmentId,
                     CheckInAt = now,
                     CheckOutAt = null,
-
-                    CheckInLatitude =
-    (decimal)request.Latitude.Value,
-
-                    CheckInLongitude =
-    (decimal)request.Longitude.Value,
-
-                    GpsAccuracyM =
-    (decimal)request.AccuracyMeters.Value,
+                    CheckInLatitude = (decimal)request.Latitude.Value,
+                    CheckInLongitude = (decimal)request.Longitude.Value,
+                    GpsAccuracyM = (decimal)request.AccuracyMeters.Value,
                     Status = status,
                     VerificationStatus = "Pending"
                 };
 
-                // Save to SQL Server
+                // Save attendance first to get its ID
                 _db.Attendances.Add(attendance);
-
                 await _db.SaveChangesAsync();
 
+                // Record the points for this check-in
+                bool isOnTime = attendance.Status == "On Time";
+
+                var pointTransaction = new PointTransaction
+                {
+                    EmployeeId = data.Assignment.EmployeeId,
+                    Points = isOnTime ? 10 : -5,
+                    TransactionType = "Attendance",
+                    Reason = $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
+                    CreatedAt = now
+                };
+
+                _db.PointTransactions.Add(pointTransaction);
+                await _db.SaveChangesAsync();
+
+                // Commit attendance and points together
                 await transaction.CommitAsync();
 
                 return Ok(new
@@ -576,9 +583,7 @@ namespace shiftIQ.API.Controllers
             }
 
             var attendance = await MyAttendance()
-                .AsNoTracking()
-                .Where(a =>
-                    a.ShiftAssignmentId == shiftAssignmentId)
+                .Where(a => a.ShiftAssignmentId == shiftAssignmentId)
                 .OrderByDescending(a => a.CheckInAt)
                 .ThenByDescending(a => a.AttendanceId)
                 .FirstOrDefaultAsync();
@@ -587,7 +592,7 @@ namespace shiftIQ.API.Controllers
             {
                 return NotFound(new
                 {
-                    message = "No attendance record found."
+                    message = "Attendance record not found."
                 });
             }
 
@@ -595,4 +600,3 @@ namespace shiftIQ.API.Controllers
         }
     }
 }
-
