@@ -7,6 +7,13 @@ namespace ShiftIQ.API.Models
     {
         public int CompanyId { get; set; }
 
+        public int? OwnerUserId { get; set; }
+        public User? Owner { get; set; }
+
+        public int GracePeriodMinutes { get; set; } = 15;
+        public decimal GeofenceRadiusMeters { get; set; } = 100;
+        public decimal MaxGpsAccuracyMeters { get; set; } = 100;
+
         public string Name { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty;
         public DateTime CreatedAt { get; set; }
@@ -18,3 +25,4 @@ namespace ShiftIQ.API.Models
         public ICollection<AIInsight> AIInsights { get; set; } = new List<AIInsight>();
     }
 }
+

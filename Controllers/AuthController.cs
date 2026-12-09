@@ -84,6 +84,17 @@ namespace ShiftIQ.API.Controllers
                 });
             }
 
+            if (role.Name != "Admin" &&
+                !await _context.Companies.AnyAsync(c =>
+                    c.CompanyId == user.CompanyId &&
+                    c.Status == "Active"))
+            {
+                return Unauthorized(new
+                {
+                    message = "Company is inactive."
+                });
+            }
+
             var claims = new List<Claim>
             {
                 new Claim(
@@ -148,3 +159,4 @@ namespace ShiftIQ.API.Controllers
         }
     }
 }
+
