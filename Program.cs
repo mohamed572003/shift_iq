@@ -1,4 +1,3 @@
-﻿
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -19,7 +18,15 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
 // Employee Service
 builder.Services.AddScoped<EmployeeService>();
+
+// Company Attendance Rules
 builder.Services.AddScoped<AttendanceRulesService>();
+
+// Attendance Points Service
+builder.Services.AddScoped<AttendancePointsService>();
+builder.Services.AddScoped<AttendanceStreakService>();
+builder.Services.AddScoped<AttendanceAbsenceService>();
+builder.Services.AddHostedService<AttendancePointsBackgroundService>();
 
 // OpenAPI with JWT Bearer support
 builder.Services.AddOpenApi(options =>
@@ -240,5 +247,3 @@ record WeatherForecast(
     public int TemperatureF =>
         32 + (int)(TemperatureC / 0.5556);
 }
-
-

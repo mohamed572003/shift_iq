@@ -10,14 +10,17 @@ namespace shiftIQ.API.DTOs
         [Range(1, int.MaxValue)]
         public int ShiftAssignmentId { get; set; }
 
+        [Required]
         [Range(-90, 90)]
-        public double Latitude { get; set; }
+        public double? Latitude { get; set; }
 
+        [Required]
         [Range(-180, 180)]
-        public double Longitude { get; set; }
+        public double? Longitude { get; set; }
 
+        [Required]
         [Range(0.1, 1000)]
-        public double AccuracyMeters { get; set; }
+        public double? AccuracyMeters { get; set; }
 
         [Required]
         public string QrToken { get; set; } = string.Empty;

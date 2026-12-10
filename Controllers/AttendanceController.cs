@@ -1,5 +1,4 @@
-﻿
-using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using Microsoft.AspNetCore.Hosting;
@@ -8,6 +7,7 @@ using ShiftIQ.API.Data;
 using shiftIQ.API.DTOs;
 using ShiftIQ.API.Models;
 using System.Data;
+using ShiftIQ.API.Services;
 
 namespace shiftIQ.API.Controllers
 {
@@ -17,6 +17,8 @@ namespace shiftIQ.API.Controllers
     {
         private readonly AppDbContext _db;
         private readonly IWebHostEnvironment _env;
+        private readonly AttendancePointsService _pointsService;
+        private readonly AttendanceRulesService _rulesService;
 
         // Temporary employee identity for local testing
         private const int DemoEmployeeId = 1;
@@ -26,10 +28,14 @@ namespace shiftIQ.API.Controllers
 
         public AttendanceController(
             AppDbContext db,
-            IWebHostEnvironment env)
+            IWebHostEnvironment env,
+            AttendancePointsService pointsService,
+            AttendanceRulesService rulesService)
         {
             _db = db;
             _env = env;
+            _pointsService = pointsService;
+            _rulesService = rulesService;
         }
 
         // Convert UTC to Egypt local time
@@ -183,12 +189,13 @@ namespace shiftIQ.API.Controllers
                 });
             }
 
-            // GPS accuracy validation
-            if (request.AccuracyMeters > 100)
+            if (!request.Latitude.HasValue ||
+                !request.Longitude.HasValue ||
+                !request.AccuracyMeters.HasValue)
             {
                 return BadRequest(new
                 {
-                    message = "GPS accuracy is too low. Please retry."
+                    message = "GPS location and accuracy are required."
                 });
             }
 
@@ -247,6 +254,34 @@ namespace shiftIQ.API.Controllers
                     });
                 }
 
+                // Get dynamic company attendance rules
+                var rules = await _rulesService.GetAsync(
+                    data.Branch.CompanyId);
+
+                if (rules == null)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Company is inactive or not found.",
+                        errorCode = "COMPANY_INACTIVE"
+                    });
+                }
+
+                // Validate GPS accuracy using company rules
+                double maxGpsAccuracy =
+                    (double)rules.MaxGpsAccuracyMeters;
+
+                if (request.AccuracyMeters.Value > maxGpsAccuracy)
+                {
+                    return BadRequest(new
+                    {
+                        message = "GPS accuracy is too low. Please retry.",
+                        errorCode = "LOW_ACCURACY",
+                        accuracyMeters = request.AccuracyMeters.Value,
+                        maxAllowedAccuracyMeters = maxGpsAccuracy
+                    });
+                }
+
                 // Calculate shift period
                 var shiftStart =
                     GetShiftStart(localNow, data.Shift);
@@ -279,20 +314,23 @@ namespace shiftIQ.API.Controllers
 
                 // Calculate distance from actual branch
                 double distance = CalculateDistance(
-                    request.Latitude,
-                    request.Longitude,
+                    request.Latitude.Value,
+                    request.Longitude.Value,
                     (double)data.Branch.Latitude,
                     (double)data.Branch.Longitude);
 
-                if (distance >
-                    (double)data.Branch.GeofenceRadiusMeters)
+                // Use company geofence radius
+                double allowedRadius =
+                    (double)rules.GeofenceRadiusMeters;
+
+                if (distance > allowedRadius)
                 {
                     return BadRequest(new
                     {
                         message = "You are outside the allowed branch location.",
+                        errorCode = "OUTSIDE_GEOFENCE",
                         distanceMeters = Math.Round(distance, 2),
-                        allowedRadiusMeters =
-                            data.Branch.GeofenceRadiusMeters
+                        allowedRadiusMeters = allowedRadius
                     });
                 }
 
@@ -317,9 +355,9 @@ namespace shiftIQ.API.Controllers
                     });
                 }
 
-                // Calculate On Time or Late
+                // Calculate On Time or Late using company grace period
                 var allowedTime = shiftStart.AddMinutes(
-                    data.Shift.GracePeriodMinutes);
+                    rules.GracePeriodMinutes);
 
                 string status;
 
@@ -335,30 +373,37 @@ namespace shiftIQ.API.Controllers
                 // Create attendance record
                 var attendance = new Attendance
                 {
-                    ShiftAssignmentId =
-                        data.Assignment.AssignmentId,
-
+                    ShiftAssignmentId = data.Assignment.AssignmentId,
                     CheckInAt = now,
                     CheckOutAt = null,
-
-                    CheckInLatitude =
-                        (decimal)request.Latitude,
-
-                    CheckInLongitude =
-                        (decimal)request.Longitude,
-
-                    GpsAccuracyM =
-                        (decimal)request.AccuracyMeters,
-
+                    CheckInLatitude = (decimal)request.Latitude.Value,
+                    CheckInLongitude = (decimal)request.Longitude.Value,
+                    GpsAccuracyM = (decimal)request.AccuracyMeters.Value,
                     Status = status,
                     VerificationStatus = "Pending"
                 };
 
-                // Save to SQL Server
+                // Save attendance first to get its ID
                 _db.Attendances.Add(attendance);
-
                 await _db.SaveChangesAsync();
 
+                // Record the points for this check-in
+                bool isOnTime = attendance.Status == "On Time";
+
+                var pointTransaction = new PointTransaction
+                {
+                    EmployeeId = data.Assignment.EmployeeId,
+                    Points = isOnTime ? 10 : -5,
+                    PointColor = isOnTime ? "Green" : "Red",
+                    TransactionType = "Attendance",
+                    Reason = $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
+                    CreatedAt = now
+                };
+
+                _db.PointTransactions.Add(pointTransaction);
+                await _db.SaveChangesAsync();
+
+                // Commit attendance and points together
                 await transaction.CommitAsync();
 
                 return Ok(new
@@ -561,9 +606,7 @@ namespace shiftIQ.API.Controllers
             }
 
             var attendance = await MyAttendance()
-                .AsNoTracking()
-                .Where(a =>
-                    a.ShiftAssignmentId == shiftAssignmentId)
+                .Where(a => a.ShiftAssignmentId == shiftAssignmentId)
                 .OrderByDescending(a => a.CheckInAt)
                 .ThenByDescending(a => a.AttendanceId)
                 .FirstOrDefaultAsync();
@@ -572,7 +615,7 @@ namespace shiftIQ.API.Controllers
             {
                 return NotFound(new
                 {
-                    message = "No attendance record found."
+                    message = "Attendance record not found."
                 });
             }
 
@@ -580,4 +623,3 @@ namespace shiftIQ.API.Controllers
         }
     }
 }
-
