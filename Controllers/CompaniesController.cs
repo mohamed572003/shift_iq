@@ -31,6 +31,14 @@ namespace ShiftIQ.API.Controllers
                 ?? User.FindFirst("sub")?.Value,
                 out int id) ? id : -1;
 
+
+        private static int[] DecodeWorkingDays(int mask)
+        {
+            return Enumerable.Range(0, 7)
+                .Where(day => (mask & (1 << day)) != 0)
+                .ToArray();
+        }
+
         private IQueryable<Company> AccessibleCompanies()
         {
             var query = _context.Companies.AsQueryable();
@@ -57,7 +65,8 @@ namespace ShiftIQ.API.Controllers
                     c.OwnerUserId,
                     c.GracePeriodMinutes,
                     c.GeofenceRadiusMeters,
-                    c.MaxGpsAccuracyMeters
+                    c.MaxGpsAccuracyMeters,
+                    WorkingDays = DecodeWorkingDays(c.WorkingDaysMask)
                 })
                 .ToListAsync();
 
@@ -80,7 +89,8 @@ namespace ShiftIQ.API.Controllers
                     c.OwnerUserId,
                     c.GracePeriodMinutes,
                     c.GeofenceRadiusMeters,
-                    c.MaxGpsAccuracyMeters
+                    c.MaxGpsAccuracyMeters,
+                    WorkingDays = DecodeWorkingDays(c.WorkingDaysMask)
                 })
                 .FirstOrDefaultAsync();
 
@@ -185,7 +195,10 @@ namespace ShiftIQ.API.Controllers
                     company.OwnerUserId,
                     company.GracePeriodMinutes,
                     company.GeofenceRadiusMeters,
-                    company.MaxGpsAccuracyMeters
+                    company.MaxGpsAccuracyMeters,
+                    WorkingDays = Enumerable.Range(0, 7)
+                        .Where(day => (company.WorkingDaysMask & (1 << day)) != 0)
+                        .ToArray()
                 });
         }
 
@@ -345,7 +358,8 @@ namespace ShiftIQ.API.Controllers
                     c.CompanyId,
                     c.GracePeriodMinutes,
                     c.GeofenceRadiusMeters,
-                    c.MaxGpsAccuracyMeters
+                    c.MaxGpsAccuracyMeters,
+                    WorkingDays = DecodeWorkingDays(c.WorkingDaysMask)
                 })
                 .FirstOrDefaultAsync();
 
@@ -371,11 +385,24 @@ namespace ShiftIQ.API.Controllers
                 return Forbid();
             }
 
+            if (request.WorkingDays != null &&
+                (request.WorkingDays.Length == 0 ||
+                 request.WorkingDays.Any(day => day < 0 || day > 6) ||
+                 request.WorkingDays.Distinct().Count() !=
+                    request.WorkingDays.Length))
+            {
+                return BadRequest(
+                    "WorkingDays must contain unique values from 0 to 6.");
+            }
+
             var oldRules = new
             {
                 company.GracePeriodMinutes,
                 company.GeofenceRadiusMeters,
-                company.MaxGpsAccuracyMeters
+                company.MaxGpsAccuracyMeters,
+                    WorkingDays = Enumerable.Range(0, 7)
+                        .Where(day => (company.WorkingDaysMask & (1 << day)) != 0)
+                        .ToArray()
             };
 
             company.GracePeriodMinutes =
@@ -386,6 +413,13 @@ namespace ShiftIQ.API.Controllers
 
             company.MaxGpsAccuracyMeters =
                 request.MaxGpsAccuracyMeters;
+
+            if (request.WorkingDays != null)
+            {
+                company.WorkingDaysMask = request.WorkingDays
+                    .Aggregate(0, (mask, day) => mask | (1 << day));
+            }
+
 
             _context.AuditLogs.Add(new AuditLog
             {
@@ -400,7 +434,10 @@ namespace ShiftIQ.API.Controllers
                     {
                         company.GracePeriodMinutes,
                         company.GeofenceRadiusMeters,
-                        company.MaxGpsAccuracyMeters
+                        company.MaxGpsAccuracyMeters,
+                    WorkingDays = Enumerable.Range(0, 7)
+                        .Where(day => (company.WorkingDaysMask & (1 << day)) != 0)
+                        .ToArray()
                     }
                 }),
                 CreatedAt = DateTime.UtcNow
@@ -490,6 +527,7 @@ namespace ShiftIQ.API.Controllers
 
     public class UpdateAttendanceRulesRequest
     {
+        public int[]? WorkingDays { get; set; }
         [Range(0, 120)]
         public int GracePeriodMinutes { get; set; } = 15;
 
@@ -500,6 +538,8 @@ namespace ShiftIQ.API.Controllers
         public decimal MaxGpsAccuracyMeters { get; set; } = 100;
     }
 }
+
+
 
 
 

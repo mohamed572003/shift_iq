@@ -323,6 +323,11 @@ namespace ShiftIQ.API.Migrations
                         .HasColumnType("nvarchar(50)")
                         .HasColumnName("status");
 
+                    b.Property<int>("WorkingDaysMask")
+                        .HasColumnType("int")
+                        .HasDefaultValue(31)
+                        .HasColumnName("working_days_mask");
+
                     b.HasKey("CompanyId");
 
                     b.HasIndex("OwnerUserId")

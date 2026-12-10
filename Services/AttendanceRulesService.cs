@@ -7,8 +7,18 @@ namespace ShiftIQ.API.Services
         int CompanyId,
         int GracePeriodMinutes,
         decimal GeofenceRadiusMeters,
-        decimal MaxGpsAccuracyMeters
-    );
+        decimal MaxGpsAccuracyMeters,
+        int WorkingDaysMask = 31
+    )
+    {
+        public int[] WorkingDays =>
+            Enumerable.Range(0, 7)
+                .Where(day => (WorkingDaysMask & (1 << day)) != 0)
+                .ToArray();
+
+        public bool IsWorkingDay(DayOfWeek day) =>
+            (WorkingDaysMask & (1 << (int)day)) != 0;
+    }
 
     public class AttendanceRulesService
     {
@@ -32,7 +42,8 @@ namespace ShiftIQ.API.Services
                     c.CompanyId,
                     c.GracePeriodMinutes,
                     c.GeofenceRadiusMeters,
-                    c.MaxGpsAccuracyMeters
+                    c.MaxGpsAccuracyMeters,
+                    c.WorkingDaysMask
                 ))
                 .FirstOrDefaultAsync(cancellationToken);
         }
