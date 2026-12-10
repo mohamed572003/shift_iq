@@ -104,5 +104,115 @@ namespace ShiftIQ.API.Services
 
             return true;
         }
+
+        // Recalculate points after an approved correction
+        public async Task RecalculateAttendancePointsAsync(
+            Attendance attendance)
+        {
+            if (_db.Database.CurrentTransaction == null)
+            {
+                throw new InvalidOperationException(
+                    "An active database transaction is required.");
+            }
+
+            int employeeId =
+                attendance.ShiftAssignment.EmployeeId;
+
+            int attendanceId = attendance.AttendanceId;
+
+            var now = DateTime.UtcNow;
+
+            string checkInPrefix =
+                $"Check-in #{attendanceId}:";
+
+            string correctionReason =
+                $"Check-in correction #{attendanceId}";
+
+            var checkInTransactions =
+                await _db.PointTransactions
+                    .Where(p =>
+                        p.EmployeeId == employeeId &&
+                        (
+                            (p.TransactionType == "Attendance" &&
+                             p.Reason.StartsWith(checkInPrefix))
+                            ||
+                            (p.TransactionType == "AttendanceCorrection" &&
+                             p.Reason == correctionReason)
+                        ))
+                    .ToListAsync();
+
+            bool hasOriginalTransaction =
+                checkInTransactions.Any(p =>
+                    p.TransactionType == "Attendance");
+
+            if (hasOriginalTransaction &&
+                (attendance.Status == "On Time" ||
+                 attendance.Status == "Late"))
+            {
+                int currentPoints =
+                    checkInTransactions.Sum(p => p.Points);
+
+                int correctPoints =
+                    attendance.Status == "On Time"
+                        ? OnTimePoints
+                        : LatePoints;
+
+                int difference =
+                    correctPoints - currentPoints;
+
+                if (difference != 0)
+                {
+                    _db.PointTransactions.Add(
+                        new PointTransaction
+                        {
+                            EmployeeId = employeeId,
+                            Points = difference,
+                            TransactionType =
+                                "AttendanceCorrection",
+                            Reason = correctionReason,
+                            CreatedAt = now
+                        });
+                }
+            }
+
+            // Refund missing checkout penalty
+            // if checkout has been corrected
+
+            if (attendance.CheckOutAt.HasValue)
+            {
+                string missingReason =
+                    $"Missing checkout #{attendanceId}";
+
+                string refundReason =
+                    $"Missing checkout correction #{attendanceId}";
+
+                int currentPenalty =
+                    await _db.PointTransactions
+                        .Where(p =>
+                            p.EmployeeId == employeeId &&
+                            (
+                                (p.TransactionType == "MissingCheckout" &&
+                                 p.Reason == missingReason)
+                                ||
+                                (p.TransactionType == "AttendanceCorrection" &&
+                                 p.Reason == refundReason)
+                            ))
+                        .SumAsync(p => p.Points);
+
+                if (currentPenalty < 0)
+                {
+                    _db.PointTransactions.Add(
+                        new PointTransaction
+                        {
+                            EmployeeId = employeeId,
+                            Points = -currentPenalty,
+                            TransactionType =
+                                "AttendanceCorrection",
+                            Reason = refundReason,
+                            CreatedAt = now
+                        });
+                }
+            }
+        }
     }
 }

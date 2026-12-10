@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using ShiftIQ.API.Data;
 using ShiftIQ.API.DTOs.AttendanceCorrections;
 using ShiftIQ.API.Models;
+using ShiftIQ.API.Services;
 
 namespace ShiftIQ.API.Controllers
 {
@@ -12,16 +13,19 @@ namespace ShiftIQ.API.Controllers
     public class AttendanceCorrectionsController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly AttendancePointsService _pointsService;
 
-        public AttendanceCorrectionsController(AppDbContext context)
+        public AttendanceCorrectionsController(
+            AppDbContext context,
+            AttendancePointsService pointsService)
         {
             _context = context;
+            _pointsService = pointsService;
         }
-    
 
-    [HttpPost]
+        [HttpPost]
         public async Task<IActionResult> CreateCorrection(
-    CreateAttendanceCorrectionDto request)
+            CreateAttendanceCorrectionDto request)
         {
             if (string.IsNullOrWhiteSpace(request.Reason))
                 return BadRequest("Reason is required.");
@@ -43,8 +47,8 @@ namespace ShiftIQ.API.Controllers
             {
                 EmployeeId = request.EmployeeId,
                 AttendanceId = request.AttendanceId,
-                RequestedCheckIn = request.RequestedCheckIn,
-                RequestedCheckOut = request.RequestedCheckOut,
+                RequestedCheckIn = request.RequestedCheckIn?.UtcDateTime,
+                RequestedCheckOut = request.RequestedCheckOut?.UtcDateTime,
                 Reason = request.Reason,
                 Status = "Pending",
                 CreatedAt = DateTime.UtcNow
@@ -63,7 +67,8 @@ namespace ShiftIQ.API.Controllers
         }
 
         [HttpGet("my")]
-        public async Task<IActionResult> GetMyCorrections([FromQuery] int employeeId)
+        public async Task<IActionResult> GetMyCorrections(
+            [FromQuery] int employeeId)
         {
             var requests = await _context.AttendanceCorrections
                 .Where(c => c.EmployeeId == employeeId)
@@ -109,12 +114,10 @@ namespace ShiftIQ.API.Controllers
             return Ok(requests);
         }
 
-
-
-        [HttpPut("{id}/approve")]
+        [HttpPut("{id:int}/approve")]
         public async Task<IActionResult> ApproveCorrection(
-            int id,
-            ReviewAttendanceCorrectionDto request)
+     [FromRoute] int id,
+     [FromBody] ReviewAttendanceCorrectionDto request)
         {
             await using var transaction =
                 await _context.Database.BeginTransactionAsync(
@@ -140,22 +143,15 @@ namespace ShiftIQ.API.Controllers
             var shift = attendance.ShiftAssignment.Shift;
 
             var egyptTimeZone =
-     TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
+                TimeZoneInfo.FindSystemTimeZoneById(
+                    "Egypt Standard Time");
 
-            
             DateTime ConvertToUtc(DateTime dateTime)
             {
-                if (dateTime.Kind == DateTimeKind.Utc)
-                    return dateTime;
-
-                var localTime = DateTime.SpecifyKind(
-                    dateTime, DateTimeKind.Unspecified);
-
-                return TimeZoneInfo.ConvertTimeToUtc(
-                    localTime, egyptTimeZone);
+                return DateTime.SpecifyKind(
+                    dateTime, DateTimeKind.Utc);
             }
 
-            
             var newCheckInUtc = correction.RequestedCheckIn.HasValue
                 ? ConvertToUtc(correction.RequestedCheckIn.Value)
                 : DateTime.SpecifyKind(
@@ -170,14 +166,12 @@ namespace ShiftIQ.API.Controllers
                             DateTimeKind.Utc)
                         : null;
 
-            
             if (newCheckOutUtc.HasValue &&
                 newCheckOutUtc.Value <= newCheckInUtc)
             {
                 return BadRequest("Check-out must be after check-in.");
             }
 
-            
             var localCheckIn = TimeZoneInfo.ConvertTimeFromUtc(
                 newCheckInUtc, egyptTimeZone);
 
@@ -196,20 +190,20 @@ namespace ShiftIQ.API.Controllers
                 ? "Late"
                 : "On Time";
 
-            
             attendance.CheckInAt = newCheckInUtc;
             attendance.CheckOutAt = newCheckOutUtc;
-
 
             correction.Status = "Approved";
             correction.ReviewedBy = request.ReviewedBy;
             correction.ReviewedAt = DateTime.UtcNow;
             correction.DecisionNote = request.DecisionNote;
 
+            await _pointsService.RecalculateAttendancePointsAsync(
+       attendance);
+
             await _context.SaveChangesAsync();
 
             await transaction.CommitAsync();
-
             return Ok(new
             {
                 message = "Attendance correction approved successfully.",
@@ -219,8 +213,6 @@ namespace ShiftIQ.API.Controllers
                 attendanceStatus = attendance.Status
             });
         }
-
-
 
         [HttpPut("{id}/reject")]
         public async Task<IActionResult> RejectCorrection(
@@ -250,6 +242,5 @@ namespace ShiftIQ.API.Controllers
                 status = correction.Status
             });
         }
-
     }
 }
