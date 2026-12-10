@@ -526,6 +526,12 @@ namespace ShiftIQ.API.Migrations
                         .HasColumnType("int")
                         .HasColumnName("employee_id");
 
+                    b.Property<string>("PointColor")
+                        .IsRequired()
+                        .HasMaxLength(10)
+                        .HasColumnType("nvarchar(10)")
+                        .HasColumnName("point_color");
+
                     b.Property<int>("Points")
                         .HasColumnType("int")
                         .HasColumnName("points");

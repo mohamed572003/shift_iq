@@ -23,6 +23,12 @@ namespace ShiftIQ.API.Configurations
                 .HasColumnName("points")
                 .IsRequired();
 
+            // PointColor
+            builder.Property(pt => pt.PointColor)
+                .HasColumnName("point_color")
+                .HasMaxLength(10)
+                .IsRequired();
+
             // TransactionType
             builder.Property(pt => pt.TransactionType)
                 .HasColumnName("transaction_type")

@@ -394,6 +394,7 @@ namespace shiftIQ.API.Controllers
                 {
                     EmployeeId = data.Assignment.EmployeeId,
                     Points = isOnTime ? 10 : -5,
+                    PointColor = isOnTime ? "Green" : "Red",
                     TransactionType = "Attendance",
                     Reason = $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
                     CreatedAt = now

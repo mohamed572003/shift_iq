@@ -1,5 +1,4 @@
-﻿
-namespace ShiftIQ.API.Models
+﻿namespace ShiftIQ.API.Models
 {
     public class PointTransaction
     {
@@ -10,7 +9,10 @@ namespace ShiftIQ.API.Models
 
         public int Points { get; set; }
 
+        public string PointColor { get; set; } = string.Empty;
+
         public string TransactionType { get; set; } = string.Empty;
+
         public string Reason { get; set; } = string.Empty;
 
         public DateTime CreatedAt { get; set; }

@@ -20,6 +20,10 @@ namespace ShiftIQ.API.Services
         public const int MissingCheckoutPoints = -5;
         public const int StreakBonusPoints = 20;
 
+        public const string Green = "Green";
+        public const string Red = "Red";
+        public const string Black = "Black";
+
         public async Task<bool> AddMissingCheckoutPointsAsync(
             int employeeId, int attendanceId)
         {
@@ -91,6 +95,7 @@ namespace ShiftIQ.API.Services
             {
                 EmployeeId = employeeId,
                 Points = MissingCheckoutPoints,
+                PointColor = Red,
                 TransactionType = "MissingCheckout",
                 Reason = reason,
                 CreatedAt = now
@@ -149,24 +154,58 @@ namespace ShiftIQ.API.Services
                 (attendance.Status == "On Time" ||
                  attendance.Status == "Late"))
             {
-                int currentPoints =
-                    checkInTransactions.Sum(p => p.Points);
+                // Current balance for each color
+                int currentGreenPoints = checkInTransactions
+                    .Where(p => p.PointColor == Green)
+                    .Sum(p => p.Points);
 
-                int correctPoints =
+                int currentRedPoints = checkInTransactions
+                    .Where(p => p.PointColor == Red)
+                    .Sum(p => p.Points);
+
+                // Correct balance based on attendance status
+                int correctGreenPoints =
                     attendance.Status == "On Time"
                         ? OnTimePoints
-                        : LatePoints;
+                        : 0;
 
-                int difference =
-                    correctPoints - currentPoints;
+                int correctRedPoints =
+                    attendance.Status == "Late"
+                        ? LatePoints
+                        : 0;
 
-                if (difference != 0)
+                // Calculate each color independently
+                int greenDifference =
+                    correctGreenPoints - currentGreenPoints;
+
+                int redDifference =
+                    correctRedPoints - currentRedPoints;
+
+                // Adjust Green Points
+                if (greenDifference != 0)
                 {
                     _db.PointTransactions.Add(
                         new PointTransaction
                         {
                             EmployeeId = employeeId,
-                            Points = difference,
+                            Points = greenDifference,
+                            PointColor = Green,
+                            TransactionType =
+                                "AttendanceCorrection",
+                            Reason = correctionReason,
+                            CreatedAt = now
+                        });
+                }
+
+                // Adjust Red Points
+                if (redDifference != 0)
+                {
+                    _db.PointTransactions.Add(
+                        new PointTransaction
+                        {
+                            EmployeeId = employeeId,
+                            Points = redDifference,
+                            PointColor = Red,
                             TransactionType =
                                 "AttendanceCorrection",
                             Reason = correctionReason,
@@ -177,7 +216,6 @@ namespace ShiftIQ.API.Services
 
             // Refund missing checkout penalty
             // if checkout has been corrected
-
             if (attendance.CheckOutAt.HasValue)
             {
                 string missingReason =
@@ -190,6 +228,7 @@ namespace ShiftIQ.API.Services
                     await _db.PointTransactions
                         .Where(p =>
                             p.EmployeeId == employeeId &&
+                            p.PointColor == Red &&
                             (
                                 (p.TransactionType == "MissingCheckout" &&
                                  p.Reason == missingReason)
@@ -206,6 +245,7 @@ namespace ShiftIQ.API.Services
                         {
                             EmployeeId = employeeId,
                             Points = -currentPenalty,
+                            PointColor = Red,
                             TransactionType =
                                 "AttendanceCorrection",
                             Reason = refundReason,
