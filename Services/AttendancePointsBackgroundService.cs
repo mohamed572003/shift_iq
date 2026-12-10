@@ -24,8 +24,10 @@ namespace ShiftIQ.API.Services
             CancellationToken stoppingToken)
         {
             var startDate = _configuration
-    .GetValue<DateTimeOffset?>("AttendancePoints:StartDateUtc")
-    ?.UtcDateTime;
+                .GetValue<DateTimeOffset?>(
+                    "AttendancePoints:StartDateUtc")
+                ?.UtcDateTime;
+
             if (!startDate.HasValue)
             {
                 _logger.LogWarning(
@@ -38,13 +40,13 @@ namespace ShiftIQ.API.Services
             {
                 try
                 {
-                    using var scope = _scopeFactory.CreateScope();
+                    using var scope =
+                        _scopeFactory.CreateScope();
 
                     var db = scope.ServiceProvider
                         .GetRequiredService<AppDbContext>();
 
-                    var pointsService = scope.ServiceProvider
-                        .GetRequiredService<AttendancePointsService>();
+                    // 1. Process missing checkout points
 
                     var records = await db.Attendances
                         .AsNoTracking()
@@ -60,18 +62,142 @@ namespace ShiftIQ.API.Services
 
                     foreach (var record in records)
                     {
-                        stoppingToken.ThrowIfCancellationRequested();
+                        stoppingToken
+                            .ThrowIfCancellationRequested();
 
-                        bool deducted = await pointsService
-                            .AddMissingCheckoutPointsAsync(
-                                record.EmployeeId,
-                                record.AttendanceId);
-
-                        if (deducted)
+                        try
                         {
-                            _logger.LogInformation(
-                                "Missing checkout points deducted for attendance {AttendanceId}",
+                            using var recordScope =
+                                _scopeFactory.CreateScope();
+
+                            var pointsService =
+                                recordScope.ServiceProvider
+                                    .GetRequiredService<
+                                        AttendancePointsService>();
+
+                            bool deducted = await pointsService
+                                .AddMissingCheckoutPointsAsync(
+                                    record.EmployeeId,
+                                    record.AttendanceId);
+
+                            if (deducted)
+                            {
+                                _logger.LogInformation(
+                                    "Missing checkout points deducted for attendance {AttendanceId}",
+                                    record.AttendanceId);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                            when (stoppingToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(
+                                ex,
+                                "Error processing missing checkout for attendance {AttendanceId}",
                                 record.AttendanceId);
+                        }
+                    }
+
+                    // Get active employees
+
+                    var employees = await db.Employees
+                        .AsNoTracking()
+                        .Where(e =>
+                            e.Status == "Active" &&
+                            e.Department.Branch.IsActive &&
+                            e.Department.Branch.Company.Status
+                                == "Active")
+                        .Select(e => new
+                        {
+                            e.EmployeeId,
+                            e.Department.Branch.CompanyId
+                        })
+                        .ToListAsync(stoppingToken);
+
+                    foreach (var employee in employees)
+                    {
+                        stoppingToken
+                            .ThrowIfCancellationRequested();
+
+                        // 2. Process streak bonuses
+
+                        try
+                        {
+                            using var streakScope =
+                                _scopeFactory.CreateScope();
+
+                            var streakService =
+                                streakScope.ServiceProvider
+                                    .GetRequiredService<
+                                        AttendanceStreakService>();
+
+                            int changes = await streakService
+                                .SynchronizeStreakBonusesAsync(
+                                    employee.EmployeeId,
+                                    employee.CompanyId,
+                                    startDate.Value);
+
+                            if (changes > 0)
+                            {
+                                _logger.LogInformation(
+                                    "Streak bonuses synchronized for employee {EmployeeId}. Changes: {Changes}",
+                                    employee.EmployeeId,
+                                    changes);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                            when (stoppingToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(
+                                ex,
+                                "Error processing streak bonuses for employee {EmployeeId}",
+                                employee.EmployeeId);
+                        }
+
+                        // 3. Process absence points
+
+                        try
+                        {
+                            using var absenceScope =
+                                _scopeFactory.CreateScope();
+
+                            var absenceService =
+                                absenceScope.ServiceProvider
+                                    .GetRequiredService<
+                                        AttendanceAbsenceService>();
+
+                            int changes = await absenceService
+                                .SynchronizeAbsencePointsAsync(
+                                    employee.EmployeeId,
+                                    employee.CompanyId,
+                                    startDate.Value);
+
+                            if (changes > 0)
+                            {
+                                _logger.LogInformation(
+                                    "Absence points synchronized for employee {EmployeeId}. Changes: {Changes}",
+                                    employee.EmployeeId,
+                                    changes);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                            when (stoppingToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(
+                                ex,
+                                "Error processing absence points for employee {EmployeeId}",
+                                employee.EmployeeId);
                         }
                     }
                 }

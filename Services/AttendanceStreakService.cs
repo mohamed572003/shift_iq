@@ -1,5 +1,7 @@
 ﻿using ShiftIQ.API.Data;
+using ShiftIQ.API.Models;
 using Microsoft.EntityFrameworkCore;
+using System.Data;
 
 namespace ShiftIQ.API.Services
 {
@@ -22,6 +24,25 @@ namespace ShiftIQ.API.Services
         public async Task<(int Current, int Best, int DaysToNextBonus)>
             CalculateStreakAsync(int employeeId, int companyId)
         {
+            var result = await EvaluateStreakAsync(
+                employeeId, companyId);
+
+            return (
+                result.Current,
+                result.Best,
+                result.DaysToNextBonus);
+        }
+
+        private async Task<(
+            int Current,
+            int Best,
+            int DaysToNextBonus,
+            List<DateTime> BonusDates)>
+            EvaluateStreakAsync(
+                int employeeId,
+                int companyId,
+                DateTime? bonusStartDate = null)
+        {
             var rules = await _rulesService.GetAsync(companyId);
 
             if (rules == null)
@@ -36,6 +57,8 @@ namespace ShiftIQ.API.Services
 
             var today = localNow.Date;
 
+            var bonusDates = new List<DateTime>();
+
             var assignments = await _db.ShiftAssignments
                 .AsNoTracking()
                 .Include(a => a.Shift)
@@ -45,7 +68,7 @@ namespace ShiftIQ.API.Services
                 .ToListAsync();
 
             if (assignments.Count == 0)
-                return (0, 0, BonusEvery);
+                return (0, 0, BonusEvery, bonusDates);
 
             var attendances = await _db.Attendances
                 .AsNoTracking()
@@ -101,6 +124,7 @@ namespace ShiftIQ.API.Services
 
             int current = 0;
             int best = 0;
+            int bonusStreak = 0;
 
             for (var date = firstDay;
                  date <= today;
@@ -166,22 +190,136 @@ namespace ShiftIQ.API.Services
                 if (failedDay)
                 {
                     current = 0;
+                    bonusStreak = 0;
                 }
                 else if (pendingDay)
                 {
-                    continue;
+                    break;
                 }
                 else
                 {
                     current++;
+
                     best = Math.Max(best, current);
+
+                    if (!bonusStartDate.HasValue ||
+                        date >= bonusStartDate.Value.Date)
+                    {
+                        bonusStreak++;
+
+                        if (bonusStreak % BonusEvery == 0)
+                        {
+                            bonusDates.Add(date);
+                        }
+                    }
                 }
             }
 
             int daysToNextBonus =
-                BonusEvery - (current % BonusEvery);
+                BonusEvery - (bonusStreak % BonusEvery);
 
-            return (current, best, daysToNextBonus);
+            return (
+                current,
+                best,
+                daysToNextBonus,
+                bonusDates);
+        }
+
+        public async Task<int> SynchronizeStreakBonusesAsync(
+            int employeeId,
+            int companyId,
+            DateTime startDateUtc)
+        {
+            await using var transaction =
+                await _db.Database.BeginTransactionAsync(
+                    IsolationLevel.Serializable);
+
+            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
+                "Egypt Standard Time");
+
+            var localStartDate =
+                TimeZoneInfo.ConvertTimeFromUtc(
+                    DateTime.SpecifyKind(
+                        startDateUtc,
+                        DateTimeKind.Utc),
+                    timeZone);
+
+            var firstEligibleDay = localStartDate.Date;
+
+            if (localStartDate.TimeOfDay != TimeSpan.Zero)
+            {
+                firstEligibleDay =
+                    firstEligibleDay.AddDays(1);
+            }
+
+            var result = await EvaluateStreakAsync(
+                employeeId,
+                companyId,
+                firstEligibleDay);
+
+            string prefix = $"Streak bonus #{companyId}:";
+
+            var expectedReasons = result.BonusDates
+                .Select(date =>
+                    $"{prefix}{date:yyyy-MM-dd}")
+                .ToHashSet();
+
+            var existingTransactions =
+                await _db.PointTransactions
+                    .Where(p =>
+                        p.EmployeeId == employeeId &&
+                        p.PointColor == "Green" &&
+                        p.TransactionType == "StreakBonus" &&
+                        p.Reason.StartsWith(prefix))
+                    .ToListAsync();
+
+            var existingBalances = existingTransactions
+                .GroupBy(p => p.Reason)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.Sum(p => p.Points));
+
+            var allReasons = expectedReasons
+                .Union(existingBalances.Keys)
+                .ToList();
+
+            int changes = 0;
+
+            foreach (var reason in allReasons)
+            {
+                int expectedPoints =
+                    expectedReasons.Contains(reason)
+                        ? BonusPoints
+                        : 0;
+
+                int existingPoints =
+                    existingBalances.GetValueOrDefault(reason);
+
+                int difference =
+                    expectedPoints - existingPoints;
+
+                if (difference == 0)
+                    continue;
+
+                _db.PointTransactions.Add(
+                    new PointTransaction
+                    {
+                        EmployeeId = employeeId,
+                        Points = difference,
+                        PointColor = "Green",
+                        TransactionType = "StreakBonus",
+                        Reason = reason,
+                        CreatedAt = DateTime.UtcNow
+                    });
+
+                changes++;
+            }
+
+            await _db.SaveChangesAsync();
+
+            await transaction.CommitAsync();
+
+            return changes;
         }
     }
 }
