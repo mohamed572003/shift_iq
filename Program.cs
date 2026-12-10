@@ -24,6 +24,7 @@ builder.Services.AddScoped<AttendanceRulesService>();
 
 // Attendance Points Service
 builder.Services.AddScoped<AttendancePointsService>();
+builder.Services.AddScoped<AttendanceStreakService>();
 builder.Services.AddHostedService<AttendancePointsBackgroundService>();
 
 // OpenAPI with JWT Bearer support
