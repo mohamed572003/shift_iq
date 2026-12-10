@@ -9,7 +9,6 @@ using ShiftIQ.API.Models;
 using System.Data;
 using ShiftIQ.API.Services;
 
-
 namespace shiftIQ.API.Controllers
 {
     [ApiController]
@@ -18,6 +17,8 @@ namespace shiftIQ.API.Controllers
     {
         private readonly AppDbContext _db;
         private readonly IWebHostEnvironment _env;
+        private readonly AttendancePointsService _pointsService;
+        private readonly AttendanceRulesService _rulesService;
 
         // Temporary employee identity for local testing
         private const int DemoEmployeeId = 1;
@@ -25,16 +26,16 @@ namespace shiftIQ.API.Controllers
         private static readonly TimeZoneInfo WorkTimeZone =
             TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
 
-        private readonly AttendancePointsService _pointsService;
-
         public AttendanceController(
             AppDbContext db,
             IWebHostEnvironment env,
-            AttendancePointsService pointsService)
+            AttendancePointsService pointsService,
+            AttendanceRulesService rulesService)
         {
             _db = db;
             _env = env;
             _pointsService = pointsService;
+            _rulesService = rulesService;
         }
 
         // Convert UTC to Egypt local time
@@ -198,20 +199,6 @@ namespace shiftIQ.API.Controllers
                 });
             }
 
-            // GPS accuracy validation
-            const double maxGpsAccuracy = 100;
-
-            if (request.AccuracyMeters.Value > maxGpsAccuracy)
-            {
-                return BadRequest(new
-                {
-                    message = "GPS accuracy is too low. Please retry.",
-                    errorCode = "LOW_GPS_ACCURACY",
-                    accuracyMeters = request.AccuracyMeters.Value,
-                    maxAllowedAccuracyMeters = maxGpsAccuracy
-                });
-            }
-
             try
             {
                 await using var transaction =
@@ -267,6 +254,34 @@ namespace shiftIQ.API.Controllers
                     });
                 }
 
+                // Get dynamic company attendance rules
+                var rules = await _rulesService.GetAsync(
+                    data.Branch.CompanyId);
+
+                if (rules == null)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Company is inactive or not found.",
+                        errorCode = "COMPANY_INACTIVE"
+                    });
+                }
+
+                // Validate GPS accuracy using company rules
+                double maxGpsAccuracy =
+                    (double)rules.MaxGpsAccuracyMeters;
+
+                if (request.AccuracyMeters.Value > maxGpsAccuracy)
+                {
+                    return BadRequest(new
+                    {
+                        message = "GPS accuracy is too low. Please retry.",
+                        errorCode = "LOW_ACCURACY",
+                        accuracyMeters = request.AccuracyMeters.Value,
+                        maxAllowedAccuracyMeters = maxGpsAccuracy
+                    });
+                }
+
                 // Calculate shift period
                 var shiftStart =
                     GetShiftStart(localNow, data.Shift);
@@ -304,8 +319,9 @@ namespace shiftIQ.API.Controllers
                     (double)data.Branch.Latitude,
                     (double)data.Branch.Longitude);
 
+                // Use company geofence radius
                 double allowedRadius =
-                    (double)data.Branch.GeofenceRadiusMeters;
+                    (double)rules.GeofenceRadiusMeters;
 
                 if (distance > allowedRadius)
                 {
@@ -339,9 +355,9 @@ namespace shiftIQ.API.Controllers
                     });
                 }
 
-                // Calculate On Time or Late
+                // Calculate On Time or Late using company grace period
                 var allowedTime = shiftStart.AddMinutes(
-                    data.Shift.GracePeriodMinutes);
+                    rules.GracePeriodMinutes);
 
                 string status;
 
@@ -520,9 +536,8 @@ namespace shiftIQ.API.Controllers
 
             return Ok(records);
         }
-     
-        // GET: api/Attendance/missing-checkouts
 
+        // GET: api/Attendance/missing-checkouts
         [HttpGet("missing-checkouts")]
         public async Task<IActionResult> GetMissingCheckouts()
         {

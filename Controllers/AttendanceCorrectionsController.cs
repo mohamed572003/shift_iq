@@ -14,13 +14,16 @@ namespace ShiftIQ.API.Controllers
     {
         private readonly AppDbContext _context;
         private readonly AttendancePointsService _pointsService;
+        private readonly AttendanceRulesService _rulesService;
 
         public AttendanceCorrectionsController(
             AppDbContext context,
-            AttendancePointsService pointsService)
+            AttendancePointsService pointsService,
+            AttendanceRulesService rulesService)
         {
             _context = context;
             _pointsService = pointsService;
+            _rulesService = rulesService;
         }
 
         [HttpPost]
@@ -116,8 +119,8 @@ namespace ShiftIQ.API.Controllers
 
         [HttpPut("{id:int}/approve")]
         public async Task<IActionResult> ApproveCorrection(
-     [FromRoute] int id,
-     [FromBody] ReviewAttendanceCorrectionDto request)
+            [FromRoute] int id,
+            [FromBody] ReviewAttendanceCorrectionDto request)
         {
             await using var transaction =
                 await _context.Database.BeginTransactionAsync(
@@ -141,6 +144,19 @@ namespace ShiftIQ.API.Controllers
 
             var attendance = correction.Attendance;
             var shift = attendance.ShiftAssignment.Shift;
+
+            // Get company attendance rules
+            var rules = await _rulesService.GetAsync(
+                shift.CompanyId);
+
+            if (rules == null)
+            {
+                return BadRequest(new
+                {
+                    message = "Company is inactive or not found.",
+                    errorCode = "COMPANY_INACTIVE"
+                });
+            }
 
             var egyptTimeZone =
                 TimeZoneInfo.FindSystemTimeZoneById(
@@ -172,23 +188,30 @@ namespace ShiftIQ.API.Controllers
                 return BadRequest("Check-out must be after check-in.");
             }
 
-            var localCheckIn = TimeZoneInfo.ConvertTimeFromUtc(
-                newCheckInUtc, egyptTimeZone);
-
-            var shiftStart = localCheckIn.Date.Add(shift.StartTime);
-
-            if (shift.StartTime > shift.EndTime &&
-                localCheckIn.TimeOfDay <= shift.EndTime)
+            // Recalculate status only when check-in is corrected
+            if (correction.RequestedCheckIn.HasValue)
             {
-                shiftStart = shiftStart.AddDays(-1);
+                var localCheckIn = TimeZoneInfo.ConvertTimeFromUtc(
+                    newCheckInUtc, egyptTimeZone);
+
+                var shiftStart = localCheckIn.Date.Add(
+                    shift.StartTime);
+
+                // Handle overnight shifts
+                if (shift.StartTime > shift.EndTime &&
+                    localCheckIn.TimeOfDay <= shift.EndTime)
+                {
+                    shiftStart = shiftStart.AddDays(-1);
+                }
+
+                // Use company grace period
+                var allowedTime = shiftStart.AddMinutes(
+                    rules.GracePeriodMinutes);
+
+                attendance.Status = localCheckIn > allowedTime
+                    ? "Late"
+                    : "On Time";
             }
-
-            var allowedTime = shiftStart.AddMinutes(
-                shift.GracePeriodMinutes);
-
-            attendance.Status = localCheckIn > allowedTime
-                ? "Late"
-                : "On Time";
 
             attendance.CheckInAt = newCheckInUtc;
             attendance.CheckOutAt = newCheckOutUtc;
@@ -198,12 +221,14 @@ namespace ShiftIQ.API.Controllers
             correction.ReviewedAt = DateTime.UtcNow;
             correction.DecisionNote = request.DecisionNote;
 
+            // Recalculate attendance points
             await _pointsService.RecalculateAttendancePointsAsync(
-       attendance);
+                attendance);
 
             await _context.SaveChangesAsync();
 
             await transaction.CommitAsync();
+
             return Ok(new
             {
                 message = "Attendance correction approved successfully.",
@@ -214,10 +239,10 @@ namespace ShiftIQ.API.Controllers
             });
         }
 
-        [HttpPut("{id}/reject")]
+        [HttpPut("{id:int}/reject")]
         public async Task<IActionResult> RejectCorrection(
-            int id,
-            ReviewAttendanceCorrectionDto request)
+            [FromRoute] int id,
+            [FromBody] ReviewAttendanceCorrectionDto request)
         {
             var correction = await _context.AttendanceCorrections
                 .FirstOrDefaultAsync(c => c.CorrectionId == id);
