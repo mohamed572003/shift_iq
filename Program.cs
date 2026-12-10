@@ -25,8 +25,6 @@ builder.Services.AddScoped<AttendanceRulesService>();
 // Attendance Points Service
 builder.Services.AddScoped<AttendancePointsService>();
 builder.Services.AddScoped<AttendanceStreakService>();
-builder.Services.AddScoped<AttendancePointsService>();
-builder.Services.AddScoped<AttendanceStreakService>();
 builder.Services.AddScoped<AttendanceAbsenceService>();
 builder.Services.AddHostedService<AttendancePointsBackgroundService>();
 

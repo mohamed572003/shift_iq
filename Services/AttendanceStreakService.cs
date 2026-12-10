@@ -9,41 +9,85 @@ namespace ShiftIQ.API.Services
     {
         private readonly AppDbContext _db;
         private readonly AttendanceRulesService _rulesService;
+        private readonly IConfiguration _configuration;
 
         public const int BonusEvery = 5;
         public const int BonusPoints = 20;
 
+        public record StreakDay(
+            string Date,
+            bool Kept,
+            string Status);
+
         public AttendanceStreakService(
             AppDbContext db,
-            AttendanceRulesService rulesService)
+            AttendanceRulesService rulesService,
+            IConfiguration configuration)
         {
             _db = db;
             _rulesService = rulesService;
+            _configuration = configuration;
         }
 
-        public async Task<(int Current, int Best, int DaysToNextBonus)>
-            CalculateStreakAsync(int employeeId, int companyId)
+        private static DateTime GetFirstEligibleDay(
+            DateTime startDateUtc)
         {
+            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
+                "Egypt Standard Time");
+
+            var localStart = TimeZoneInfo.ConvertTimeFromUtc(
+                DateTime.SpecifyKind(
+                    startDateUtc, DateTimeKind.Utc),
+                timeZone);
+
+            return localStart.TimeOfDay == TimeSpan.Zero
+                ? localStart.Date
+                : localStart.Date.AddDays(1);
+        }
+
+        public async Task<(
+            int Current,
+            int Best,
+            int DaysToNextBonus,
+            List<StreakDay> RecentDays)>
+            CalculateStreakAsync(
+                int employeeId,
+                int companyId)
+        {
+            var startDate = _configuration
+                .GetValue<DateTimeOffset?>(
+                    "AttendancePoints:StartDateUtc")
+                ?.UtcDateTime;
+
+            DateTime bonusStartDate = startDate.HasValue
+                ? GetFirstEligibleDay(startDate.Value)
+                : DateTime.MaxValue.Date;
+
             var result = await EvaluateStreakAsync(
-                employeeId, companyId);
+                employeeId,
+                companyId,
+                bonusStartDate);
 
             return (
                 result.Current,
                 result.Best,
-                result.DaysToNextBonus);
+                result.DaysToNextBonus,
+                result.RecentDays);
         }
 
         private async Task<(
             int Current,
             int Best,
             int DaysToNextBonus,
-            List<DateTime> BonusDates)>
+            List<DateTime> BonusDates,
+            List<StreakDay> RecentDays)>
             EvaluateStreakAsync(
                 int employeeId,
                 int companyId,
-                DateTime? bonusStartDate = null)
+                DateTime bonusStartDate)
         {
-            var rules = await _rulesService.GetAsync(companyId);
+            var rules = await _rulesService.GetAsync(
+                companyId);
 
             if (rules == null)
                 throw new InvalidOperationException(
@@ -56,8 +100,10 @@ namespace ShiftIQ.API.Services
                 DateTime.UtcNow, timeZone);
 
             var today = localNow.Date;
+            var recentStart = today.AddDays(-6);
 
             var bonusDates = new List<DateTime>();
+            var recentDays = new List<StreakDay>();
 
             var assignments = await _db.ShiftAssignments
                 .AsNoTracking()
@@ -66,9 +112,6 @@ namespace ShiftIQ.API.Services
                     a.EmployeeId == employeeId &&
                     a.Shift.CompanyId == companyId)
                 .ToListAsync();
-
-            if (assignments.Count == 0)
-                return (0, 0, BonusEvery, bonusDates);
 
             var attendances = await _db.Attendances
                 .AsNoTracking()
@@ -110,7 +153,8 @@ namespace ShiftIQ.API.Services
                         a.Status
                     };
                 })
-                .ToLookup(a => (a.ShiftAssignmentId, a.Date));
+                .ToLookup(a =>
+                    (a.ShiftAssignmentId, a.Date));
 
             var leaves = await _db.LeaveRequests
                 .AsNoTracking()
@@ -119,26 +163,58 @@ namespace ShiftIQ.API.Services
                     l.Status == "Approved")
                 .ToListAsync();
 
-            var firstDay = assignments
-                .Min(a => a.EffectiveFrom).Date;
+            var firstDay = assignments.Count == 0
+                ? recentStart
+                : assignments.Min(a => a.EffectiveFrom).Date;
+
+            if (firstDay > recentStart)
+                firstDay = recentStart;
 
             int current = 0;
             int best = 0;
             int bonusStreak = 0;
 
+            bool streakPending = false;
+
+            void AddRecentDay(
+                DateTime date,
+                bool kept,
+                string status)
+            {
+                if (date >= recentStart)
+                {
+                    recentDays.Add(new StreakDay(
+                        date.ToString("yyyy-MM-dd"),
+                        kept,
+                        status));
+                }
+            }
+
             for (var date = firstDay;
                  date <= today;
                  date = date.AddDays(1))
             {
+                // Weekly day off
+
                 if (!rules.IsWorkingDay(date.DayOfWeek))
+                {
+                    AddRecentDay(date, false, "Day Off");
                     continue;
+                }
+
+                // Approved leave
 
                 bool hasLeave = leaves.Any(l =>
                     l.StartDate.Date <= date &&
                     l.EndDate.Date >= date);
 
                 if (hasLeave)
+                {
+                    AddRecentDay(date, false, "Leave");
                     continue;
+                }
+
+                // Assigned shifts
 
                 var dailyAssignments = assignments
                     .Where(a =>
@@ -148,9 +224,13 @@ namespace ShiftIQ.API.Services
                     .ToList();
 
                 if (dailyAssignments.Count == 0)
+                {
+                    AddRecentDay(date, false, "No Shift");
                     continue;
+                }
 
-                bool failedDay = false;
+                bool hasLate = false;
+                bool hasAbsence = false;
                 bool pendingDay = false;
 
                 foreach (var assignment in dailyAssignments)
@@ -160,8 +240,8 @@ namespace ShiftIQ.API.Services
 
                     if (records.Any(a => a.Status == "Late"))
                     {
-                        failedDay = true;
-                        break;
+                        hasLate = true;
+                        continue;
                     }
 
                     if (records.Any(a => a.Status == "On Time"))
@@ -182,28 +262,49 @@ namespace ShiftIQ.API.Services
                     }
                     else
                     {
-                        failedDay = true;
-                        break;
+                        hasAbsence = true;
                     }
                 }
 
-                if (failedDay)
+                // Failed attendance day
+
+                if (hasLate || hasAbsence)
                 {
-                    current = 0;
-                    bonusStreak = 0;
+                    AddRecentDay(
+                        date,
+                        false,
+                        hasAbsence ? "Absent" : "Late");
+
+                    if (!streakPending)
+                    {
+                        current = 0;
+                        bonusStreak = 0;
+                    }
                 }
+
+                // Shift has not ended yet
+
                 else if (pendingDay)
                 {
-                    break;
+                    AddRecentDay(date, false, "Pending");
+
+                    streakPending = true;
                 }
+
+                // Successful attendance day
+
                 else
                 {
+                    AddRecentDay(date, true, "On Time");
+
+                    if (streakPending)
+                        continue;
+
                     current++;
 
                     best = Math.Max(best, current);
 
-                    if (!bonusStartDate.HasValue ||
-                        date >= bonusStartDate.Value.Date)
+                    if (date >= bonusStartDate.Date)
                     {
                         bonusStreak++;
 
@@ -222,7 +323,8 @@ namespace ShiftIQ.API.Services
                 current,
                 best,
                 daysToNextBonus,
-                bonusDates);
+                bonusDates,
+                recentDays);
         }
 
         public async Task<int> SynchronizeStreakBonusesAsync(
@@ -234,30 +336,16 @@ namespace ShiftIQ.API.Services
                 await _db.Database.BeginTransactionAsync(
                     IsolationLevel.Serializable);
 
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
-                "Egypt Standard Time");
-
-            var localStartDate =
-                TimeZoneInfo.ConvertTimeFromUtc(
-                    DateTime.SpecifyKind(
-                        startDateUtc,
-                        DateTimeKind.Utc),
-                    timeZone);
-
-            var firstEligibleDay = localStartDate.Date;
-
-            if (localStartDate.TimeOfDay != TimeSpan.Zero)
-            {
-                firstEligibleDay =
-                    firstEligibleDay.AddDays(1);
-            }
+            var firstEligibleDay =
+                GetFirstEligibleDay(startDateUtc);
 
             var result = await EvaluateStreakAsync(
                 employeeId,
                 companyId,
                 firstEligibleDay);
 
-            string prefix = $"Streak bonus #{companyId}:";
+            string prefix =
+                $"Streak bonus #{companyId}:";
 
             var expectedReasons = result.BonusDates
                 .Select(date =>
