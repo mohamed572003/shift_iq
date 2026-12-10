@@ -11,6 +11,7 @@ namespace ShiftIQ.API.Models
         public User? Owner { get; set; }
 
         public int GracePeriodMinutes { get; set; } = 15;
+        public int WorkingDaysMask { get; set; } = 31;
         public decimal GeofenceRadiusMeters { get; set; } = 100;
         public decimal MaxGpsAccuracyMeters { get; set; } = 100;
 
@@ -25,4 +26,5 @@ namespace ShiftIQ.API.Models
         public ICollection<AIInsight> AIInsights { get; set; } = new List<AIInsight>();
     }
 }
+
 

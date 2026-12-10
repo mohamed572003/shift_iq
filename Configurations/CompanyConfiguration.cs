@@ -45,6 +45,12 @@ namespace ShiftIQ.API.Configurations
                 .HasFilter("[owner_user_id] IS NOT NULL");
 
             // Attendance Rules
+            builder.Property(c => c.WorkingDaysMask)
+                .HasColumnName("working_days_mask")
+                .HasDefaultValue(31)
+                .ValueGeneratedNever()
+                .IsRequired();
+
             builder.Property(c => c.GracePeriodMinutes)
                 .HasColumnName("grace_period_minutes")
                 .HasDefaultValue(15)
@@ -93,3 +99,4 @@ namespace ShiftIQ.API.Configurations
         }
     }
 }
+
