@@ -292,11 +292,30 @@ namespace ShiftIQ.API.Migrations
                         .HasColumnName("created_at")
                         .HasDefaultValueSql("SYSUTCDATETIME()");
 
+                    b.Property<decimal>("GeofenceRadiusMeters")
+                        .HasColumnType("decimal(10,2)")
+                        .HasDefaultValue(100m)
+                        .HasColumnName("geofence_radius_meters");
+
+                    b.Property<int>("GracePeriodMinutes")
+                        .HasColumnType("int")
+                        .HasDefaultValue(15)
+                        .HasColumnName("grace_period_minutes");
+
+                    b.Property<decimal>("MaxGpsAccuracyMeters")
+                        .HasColumnType("decimal(10,2)")
+                        .HasDefaultValue(100m)
+                        .HasColumnName("max_gps_accuracy_meters");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)")
                         .HasColumnName("name");
+
+                    b.Property<int?>("OwnerUserId")
+                        .HasColumnType("int")
+                        .HasColumnName("owner_user_id");
 
                     b.Property<string>("Status")
                         .IsRequired()
@@ -305,6 +324,10 @@ namespace ShiftIQ.API.Migrations
                         .HasColumnName("status");
 
                     b.HasKey("CompanyId");
+
+                    b.HasIndex("OwnerUserId")
+                        .IsUnique()
+                        .HasFilter("[owner_user_id] IS NOT NULL");
 
                     b.ToTable("Company", (string)null);
                 });
@@ -872,6 +895,16 @@ namespace ShiftIQ.API.Migrations
                         .IsRequired();
 
                     b.Navigation("Company");
+                });
+
+            modelBuilder.Entity("ShiftIQ.API.Models.Company", b =>
+                {
+                    b.HasOne("ShiftIQ.API.Models.User", "Owner")
+                        .WithMany()
+                        .HasForeignKey("OwnerUserId")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.Navigation("Owner");
                 });
 
             modelBuilder.Entity("ShiftIQ.API.Models.Department", b =>

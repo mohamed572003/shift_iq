@@ -19,9 +19,13 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 // Employee Service
 builder.Services.AddScoped<EmployeeService>();
 
+// Company Attendance Rules
+builder.Services.AddScoped<AttendanceRulesService>();
+
 // Attendance Points Service
 builder.Services.AddScoped<AttendancePointsService>();
 builder.Services.AddHostedService<AttendancePointsBackgroundService>();
+
 // OpenAPI with JWT Bearer support
 builder.Services.AddOpenApi(options =>
 {
@@ -152,6 +156,16 @@ builder.Services
                     StringComparison.OrdinalIgnoreCase))
                 {
                     context.Fail("Account is inactive.");
+                    return;
+                }
+
+                if (user.Role?.Name != "Admin" &&
+                    !await db.Companies.AnyAsync(c =>
+                        c.CompanyId == user.CompanyId &&
+                        c.Status == "Active",
+                        context.HttpContext.RequestAborted))
+                {
+                    context.Fail("Company is inactive.");
                     return;
                 }
 

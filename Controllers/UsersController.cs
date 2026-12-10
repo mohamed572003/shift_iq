@@ -222,6 +222,14 @@ namespace ShiftIQ.API.Controllers
             if (!CanManageRole(role.Name))
                 return Forbid();
 
+            if (role.Name != "CompanyAdmin" &&
+                await _context.Companies.AnyAsync(c =>
+                    c.OwnerUserId == id))
+            {
+                return BadRequest(
+                    "Assign another company owner first.");
+            }
+
             user.RoleId = request.RoleId;
 
             await _context.SaveChangesAsync();
@@ -246,6 +254,14 @@ namespace ShiftIQ.API.Controllers
                 request.Status != "Inactive")
                 return BadRequest(
                     "Status must be Active or Inactive.");
+
+            if (request.Status == "Inactive" &&
+                await _context.Companies.AnyAsync(c =>
+                    c.OwnerUserId == id))
+            {
+                return BadRequest(
+                    "Assign another company owner first.");
+            }
 
             user.Status = request.Status;
 
@@ -287,3 +303,4 @@ namespace ShiftIQ.API.Controllers
         public string Status { get; set; } = string.Empty;
     }
 }
+
