@@ -7,6 +7,7 @@ using ShiftIQ.API.Data;
 using shiftIQ.API.DTOs;
 using ShiftIQ.API.Models;
 using System.Data;
+using ShiftIQ.API.Services;
 
 namespace shiftIQ.API.Controllers
 {
@@ -23,12 +24,16 @@ namespace shiftIQ.API.Controllers
         private static readonly TimeZoneInfo WorkTimeZone =
             TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
 
+        private readonly AttendancePointsService _pointsService;
+
         public AttendanceController(
             AppDbContext db,
-            IWebHostEnvironment env)
+            IWebHostEnvironment env,
+            AttendancePointsService pointsService)
         {
             _db = db;
             _env = env;
+            _pointsService = pointsService;
         }
 
         // Convert UTC to Egypt local time
@@ -514,8 +519,9 @@ namespace shiftIQ.API.Controllers
 
             return Ok(records);
         }
-
+     
         // GET: api/Attendance/missing-checkouts
+
         [HttpGet("missing-checkouts")]
         public async Task<IActionResult> GetMissingCheckouts()
         {

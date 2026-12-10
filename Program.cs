@@ -1,4 +1,3 @@
-
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -20,6 +19,9 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 // Employee Service
 builder.Services.AddScoped<EmployeeService>();
 
+// Attendance Points Service
+builder.Services.AddScoped<AttendancePointsService>();
+builder.Services.AddHostedService<AttendancePointsBackgroundService>();
 // OpenAPI with JWT Bearer support
 builder.Services.AddOpenApi(options =>
 {
