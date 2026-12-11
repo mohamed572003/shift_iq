@@ -10,6 +10,11 @@ using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Frontend integration mode
+var frontendIntegrationEnabled =
+    builder.Configuration.GetValue<bool>(
+        "FrontendIntegration:Enabled");
+
 // Database
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlServer(
@@ -22,10 +27,11 @@ builder.Services.AddScoped<EmployeeService>();
 // Company Attendance Rules
 builder.Services.AddScoped<AttendanceRulesService>();
 
-// Attendance Points Service
+// Attendance Points Services
 builder.Services.AddScoped<AttendancePointsService>();
 builder.Services.AddScoped<AttendanceStreakService>();
 builder.Services.AddScoped<AttendanceAbsenceService>();
+
 builder.Services.AddHostedService<AttendancePointsBackgroundService>();
 
 // OpenAPI with JWT Bearer support
@@ -74,6 +80,17 @@ builder.Services.AddOpenApi(options =>
 });
 
 builder.Services.AddControllers();
+
+// Frontend CORS
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("FrontendPolicy", policy =>
+    {
+        policy.WithOrigins("http://localhost:5173")
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
+});
 
 // JWT Settings
 var jwtKey = builder.Configuration["Jwt:Key"]
@@ -193,9 +210,89 @@ builder.Services
 builder.Services.AddAuthorization();
 
 var app = builder.Build();
+if (frontendIntegrationEnabled)
+{
+    app.UseExceptionHandler(errorApp =>
+    {
+        errorApp.Run(async context =>
+        {
+            context.Response.StatusCode = 500;
+
+            await context.Response.WriteAsJsonAsync(new
+            {
+                errorCode = "INTERNAL_SERVER_ERROR",
+                message = "An unexpected error occurred."
+            });
+        });
+    });
+}
+// Frontend integration mode
+// Restrict access to explicitly approved endpoints
+if (frontendIntegrationEnabled)
+{
+    if (!app.Environment.IsDevelopment())
+    {
+        throw new InvalidOperationException(
+            "Frontend integration mode is for development only.");
+    }
+
+    var allowedEndpoints = new HashSet<string>(
+        StringComparer.OrdinalIgnoreCase)
+    {
+        "POST /api/auth/login",
+
+        "GET /api/points/summary",
+        "GET /api/points/transactions",
+        "GET /api/points/streak",
+
+        "GET /api/attendance/today",
+        "POST /api/attendance/check-in",
+        "POST /api/attendance/check-out",
+        "GET /api/attendance/history"
+    };
+
+    app.Use(async (context, next) =>
+    {
+        var path =
+            context.Request.Path.Value ?? string.Empty;
+
+        var method = context.Request.Method;
+
+        // Allow CORS preflight only for approved endpoints
+        if (HttpMethods.IsOptions(method))
+        {
+            method = context.Request.Headers[
+                "Access-Control-Request-Method"
+            ].ToString();
+        }
+
+        var endpoint = $"{method} {path}";
+
+        if (!allowedEndpoints.Contains(endpoint))
+        {
+            context.Response.StatusCode =
+                StatusCodes.Status404NotFound;
+
+            await context.Response.WriteAsJsonAsync(new
+            {
+                message = "Endpoint is not available in integration mode.",
+                errorCode = "ENDPOINT_NOT_AVAILABLE"
+            });
+
+            return;
+        }
+
+        await next();
+    });
+
+    app.Logger.LogWarning(
+        "Frontend integration mode is enabled.");
+}
 
 // Swagger
-if (app.Environment.IsDevelopment())
+// Disabled during frontend integration mode
+if (app.Environment.IsDevelopment() &&
+    !frontendIntegrationEnabled)
 {
     app.MapOpenApi();
 
@@ -210,9 +307,40 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 
+app.UseRouting();
+
+// Enable Frontend CORS
+app.UseCors("FrontendPolicy");
+
 // Authentication must come before Authorization
 app.UseAuthentication();
 app.UseAuthorization();
+
+// Additional authentication requirement
+// for frontend integration mode
+if (frontendIntegrationEnabled)
+{
+    app.Use(async (context, next) =>
+    {
+        var isLogin =
+            HttpMethods.IsPost(context.Request.Method) &&
+            string.Equals(
+                context.Request.Path.Value,
+                "/api/auth/login",
+                StringComparison.OrdinalIgnoreCase);
+
+        if (!isLogin &&
+            context.User.Identity?.IsAuthenticated != true)
+        {
+            context.Response.StatusCode =
+                StatusCodes.Status401Unauthorized;
+
+            return;
+        }
+
+        await next();
+    });
+}
 
 app.MapControllers();
 
