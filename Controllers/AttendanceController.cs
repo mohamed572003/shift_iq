@@ -8,10 +8,13 @@ using shiftIQ.API.DTOs;
 using ShiftIQ.API.Models;
 using System.Data;
 using ShiftIQ.API.Services;
+using Microsoft.AspNetCore.Authorization;
+using System.Security.Claims;
 
 namespace shiftIQ.API.Controllers
 {
     [ApiController]
+    [Authorize]
     [Route("api/[controller]")]
     public class AttendanceController : ControllerBase
     {
@@ -19,9 +22,6 @@ namespace shiftIQ.API.Controllers
         private readonly IWebHostEnvironment _env;
         private readonly AttendancePointsService _pointsService;
         private readonly AttendanceRulesService _rulesService;
-
-        // Temporary employee identity for local testing
-        private const int DemoEmployeeId = 1;
 
         private static readonly TimeZoneInfo WorkTimeZone =
             TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
@@ -109,18 +109,49 @@ namespace shiftIQ.API.Controllers
             return end;
         }
 
-        // Temporary employee scope for local testing
-        private IQueryable<Attendance> MyAttendance()
+        // Get employee identity from JWT
+        private async Task<int?> GetCurrentEmployeeIdAsync()
         {
+            var userClaim =
+                User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                ?? User.FindFirst("sub")?.Value;
+
+            var companyClaim =
+                User.FindFirst("companyId")?.Value;
+
+            if (!int.TryParse(userClaim, out int userId) ||
+                !int.TryParse(companyClaim, out int companyId))
+            {
+                return null;
+            }
+
+            return await _db.Employees
+                .AsNoTracking()
+                .Where(e =>
+                    e.UserId == userId &&
+                    e.Status == "Active" &&
+                    e.Department.Branch.IsActive &&
+                    e.Department.Branch.CompanyId == companyId &&
+                    e.Department.Branch.Company.Status == "Active")
+                .Select(e => (int?)e.EmployeeId)
+                .SingleOrDefaultAsync();
+        }
+
+        // Restrict attendance to authenticated employee and company
+        private IQueryable<Attendance> MyAttendance(int employeeId)
+        {
+            int companyId =
+                int.Parse(User.FindFirst("companyId")!.Value);
+
             return _db.Attendances.Where(a =>
-                _db.ShiftAssignments.Any(s =>
-                    s.AssignmentId == a.ShiftAssignmentId &&
-                    s.EmployeeId == DemoEmployeeId));
+                a.ShiftAssignment.EmployeeId == employeeId &&
+                a.ShiftAssignment.Shift.CompanyId == companyId &&
+                a.ShiftAssignment.Employee.Department.Branch.CompanyId
+                    == companyId);
         }
 
         // Restore UTC information after reading datetime2
-        private static Attendance MarkUtc(
-            Attendance record)
+        private static Attendance MarkUtc(Attendance record)
         {
             record.CheckInAt = DateTime.SpecifyKind(
                 record.CheckInAt, DateTimeKind.Utc);
@@ -160,13 +191,21 @@ namespace shiftIQ.API.Controllers
             if (!_env.IsDevelopment())
                 return NotFound();
 
-            if (request.EmployeeId != DemoEmployeeId)
+            var employeeId = await GetCurrentEmployeeIdAsync();
+
+            if (!employeeId.HasValue)
+                return Forbid();
+
+            if (request.EmployeeId != employeeId.Value)
             {
                 return StatusCode(403, new
                 {
                     message = "Employee is not allowed."
                 });
             }
+
+            int companyId =
+                int.Parse(User.FindFirst("companyId")!.Value);
 
             var now = DateTime.UtcNow;
             var localNow = ToLocal(now);
@@ -223,7 +262,9 @@ namespace shiftIQ.API.Controllers
                     where assignment.AssignmentId ==
                           request.ShiftAssignmentId
                        && employee.EmployeeId ==
-                          DemoEmployeeId
+                          employeeId.Value
+                       && branch.CompanyId == companyId
+                       && shift.CompanyId == companyId
                     select new
                     {
                         Assignment = assignment,
@@ -238,7 +279,8 @@ namespace shiftIQ.API.Controllers
                 {
                     return NotFound(new
                     {
-                        message = "Employee or shift assignment not found."
+                        message =
+                            "Employee or shift assignment not found."
                     });
                 }
 
@@ -250,7 +292,8 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "Employee, shift or branch is invalid."
+                        message =
+                            "Employee, shift or branch is invalid."
                     });
                 }
 
@@ -262,12 +305,13 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "Company is inactive or not found.",
+                        message =
+                            "Company is inactive or not found.",
                         errorCode = "COMPANY_INACTIVE"
                     });
                 }
 
-                // Validate GPS accuracy using company rules
+                // Validate GPS accuracy
                 double maxGpsAccuracy =
                     (double)rules.MaxGpsAccuracyMeters;
 
@@ -275,10 +319,13 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "GPS accuracy is too low. Please retry.",
+                        message =
+                            "GPS accuracy is too low. Please retry.",
                         errorCode = "LOW_ACCURACY",
-                        accuracyMeters = request.AccuracyMeters.Value,
-                        maxAllowedAccuracyMeters = maxGpsAccuracy
+                        accuracyMeters =
+                            request.AccuracyMeters.Value,
+                        maxAllowedAccuracyMeters =
+                            maxGpsAccuracy
                     });
                 }
 
@@ -298,7 +345,8 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "Shift assignment is not effective."
+                        message =
+                            "Shift assignment is not effective."
                     });
                 }
 
@@ -308,7 +356,8 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "Check-in is outside the scheduled shift."
+                        message =
+                            "Check-in is outside the scheduled shift."
                     });
                 }
 
@@ -327,14 +376,15 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "You are outside the allowed branch location.",
+                        message =
+                            "You are outside the allowed branch location.",
                         errorCode = "OUTSIDE_GEOFENCE",
                         distanceMeters = Math.Round(distance, 2),
                         allowedRadiusMeters = allowedRadius
                     });
                 }
 
-                // Prevent duplicate check-in for this shift occurrence
+                // Prevent duplicate check-in
                 var startUtc = ToUtc(shiftStart);
 
                 var nextStartUtc =
@@ -351,11 +401,12 @@ namespace shiftIQ.API.Controllers
                 {
                     return Conflict(new
                     {
-                        message = "Attendance already recorded for this shift today."
+                        message =
+                            "Attendance already recorded for this shift today."
                     });
                 }
 
-                // Calculate On Time or Late using company grace period
+                // Calculate On Time or Late
                 var allowedTime = shiftStart.AddMinutes(
                     rules.GracePeriodMinutes);
 
@@ -373,22 +424,28 @@ namespace shiftIQ.API.Controllers
                 // Create attendance record
                 var attendance = new Attendance
                 {
-                    ShiftAssignmentId = data.Assignment.AssignmentId,
+                    ShiftAssignmentId =
+                        data.Assignment.AssignmentId,
                     CheckInAt = now,
                     CheckOutAt = null,
-                    CheckInLatitude = (decimal)request.Latitude.Value,
-                    CheckInLongitude = (decimal)request.Longitude.Value,
-                    GpsAccuracyM = (decimal)request.AccuracyMeters.Value,
+                    CheckInLatitude =
+                        (decimal)request.Latitude.Value,
+                    CheckInLongitude =
+                        (decimal)request.Longitude.Value,
+                    GpsAccuracyM =
+                        (decimal)request.AccuracyMeters.Value,
                     Status = status,
                     VerificationStatus = "Pending"
                 };
 
                 // Save attendance first to get its ID
                 _db.Attendances.Add(attendance);
+
                 await _db.SaveChangesAsync();
 
-                // Record the points for this check-in
-                bool isOnTime = attendance.Status == "On Time";
+                // Record attendance points
+                bool isOnTime =
+                    attendance.Status == "On Time";
 
                 var pointTransaction = new PointTransaction
                 {
@@ -396,11 +453,13 @@ namespace shiftIQ.API.Controllers
                     Points = isOnTime ? 10 : -5,
                     PointColor = isOnTime ? "Green" : "Red",
                     TransactionType = "Attendance",
-                    Reason = $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
+                    Reason =
+                        $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
                     CreatedAt = now
                 };
 
                 _db.PointTransactions.Add(pointTransaction);
+
                 await _db.SaveChangesAsync();
 
                 // Commit attendance and points together
@@ -408,7 +467,8 @@ namespace shiftIQ.API.Controllers
 
                 return Ok(new
                 {
-                    message = "Check-in recorded successfully in database.",
+                    message =
+                        "Check-in recorded successfully in database.",
                     distanceMeters = Math.Round(distance, 2),
                     attendance
                 });
@@ -430,13 +490,19 @@ namespace shiftIQ.API.Controllers
             if (!_env.IsDevelopment())
                 return NotFound();
 
+            var employeeId = await GetCurrentEmployeeIdAsync();
+
+            if (!employeeId.HasValue)
+                return Forbid();
+
             try
             {
                 await using var transaction =
                     await _db.Database.BeginTransactionAsync(
                         IsolationLevel.Serializable);
 
-                var attendance = await MyAttendance()
+                var attendance =
+                    await MyAttendance(employeeId.Value)
                     .Where(a =>
                         a.ShiftAssignmentId ==
                         request.ShiftAssignmentId)
@@ -483,20 +549,21 @@ namespace shiftIQ.API.Controllers
                 {
                     return BadRequest(new
                     {
-                        message = "Check-out must be after check-in."
+                        message =
+                            "Check-out must be after check-in."
                     });
                 }
 
                 var shiftStart = GetShiftStart(
                     ToLocal(attendance.CheckInAt), shift);
 
-                // Do not close an old missing checkout
-                // after the next shift occurrence starts
+                // Prevent closing old attendance records
                 if (ToLocal(now) >= shiftStart.AddDays(1))
                 {
                     return Conflict(new
                     {
-                        message = "Old attendance requires a correction request."
+                        message =
+                            "Old attendance requires a correction request."
                     });
                 }
 
@@ -508,7 +575,8 @@ namespace shiftIQ.API.Controllers
 
                 return Ok(new
                 {
-                    message = "Check-out recorded successfully in database.",
+                    message =
+                        "Check-out recorded successfully in database.",
                     attendance = MarkUtc(attendance)
                 });
             }
@@ -528,7 +596,13 @@ namespace shiftIQ.API.Controllers
             if (!_env.IsDevelopment())
                 return NotFound();
 
-            var records = await MyAttendance()
+            var employeeId = await GetCurrentEmployeeIdAsync();
+
+            if (!employeeId.HasValue)
+                return Forbid();
+
+            var records =
+                await MyAttendance(employeeId.Value)
                 .AsNoTracking()
                 .OrderByDescending(a => a.CheckInAt)
                 .ToListAsync();
@@ -545,10 +619,15 @@ namespace shiftIQ.API.Controllers
             if (!_env.IsDevelopment())
                 return NotFound();
 
+            var employeeId = await GetCurrentEmployeeIdAsync();
+
+            if (!employeeId.HasValue)
+                return Forbid();
+
             var localNow = ToLocal(DateTime.UtcNow);
 
             var records = await (
-                from attendance in MyAttendance()
+                from attendance in MyAttendance(employeeId.Value)
                 join assignment in _db.ShiftAssignments
                     on attendance.ShiftAssignmentId
                     equals assignment.AssignmentId
@@ -597,6 +676,11 @@ namespace shiftIQ.API.Controllers
             if (!_env.IsDevelopment())
                 return NotFound();
 
+            var employeeId = await GetCurrentEmployeeIdAsync();
+
+            if (!employeeId.HasValue)
+                return Forbid();
+
             if (shiftAssignmentId <= 0)
             {
                 return BadRequest(new
@@ -605,8 +689,10 @@ namespace shiftIQ.API.Controllers
                 });
             }
 
-            var attendance = await MyAttendance()
-                .Where(a => a.ShiftAssignmentId == shiftAssignmentId)
+            var attendance =
+                await MyAttendance(employeeId.Value)
+                .Where(a =>
+                    a.ShiftAssignmentId == shiftAssignmentId)
                 .OrderByDescending(a => a.CheckInAt)
                 .ThenByDescending(a => a.AttendanceId)
                 .FirstOrDefaultAsync();
