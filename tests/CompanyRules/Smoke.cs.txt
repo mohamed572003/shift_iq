@@ -40,9 +40,10 @@ void Check(bool ok,string label)
     if(!ok) throw new Exception(label);
     Console.WriteLine("PASS "+label);
 }
+var baseUrl="http://127.0.0.1:5287";
 async Task<JsonNode> Call(string method,string path,int expected,string? token=null,object? payload=null)
 {
-    using var req = new HttpRequestMessage(new HttpMethod(method),path);
+    using var req = new HttpRequestMessage(new HttpMethod(method),baseUrl+path);
     if(token!=null) req.Headers.Authorization=new("Bearer",token);
     if(payload!=null) req.Content=JsonContent.Create(payload);
     using var res=await client.SendAsync(req);
@@ -138,3 +139,73 @@ foreach(var action in new[]{"CreateCompany","UpdateCompany","AssignCompanyOwner"
 var latest=audit.First(row=>row?["action"]?.ToString()=="UpdateAttendanceRules")!;
 var data=JsonNode.Parse(latest["details"]!.ToString())!;
 Check(latest["userId"]!.GetValue<int>()==replacement.UserId && data["OldRules"]!["GracePeriodMinutes"]!.GetValue<int>()==15 && data["NewRules"]!["GracePeriodMinutes"]!.GetValue<int>()==30,"audit actor and grace change");
+    
+// Verify administration separately without changing the integration allowlist.
+const string users="/api/Users", employees="/api/Employees";
+await Call("GET",users,404,admin);
+await Call("GET",employees,404,admin);
+var start = new System.Diagnostics.ProcessStartInfo("dotnet",
+    "bin/Release/net10.0/ShiftIQ.API.dll --urls http://127.0.0.1:5288")
+{
+    UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true
+};
+start.Environment["FrontendIntegration__Enabled"]="false";
+using var normal = System.Diagnostics.Process.Start(start) ?? throw new Exception("Start failed");
+normal.BeginOutputReadLine();
+normal.BeginErrorReadLine();
+try
+{
+    baseUrl="http://127.0.0.1:5288";
+    for(int attempt=0;attempt<45;attempt++)
+    {
+        if(normal.HasExited) throw new Exception("Normal API exited");
+        try { using var ready=await client.GetAsync(baseUrl+users); break; }
+        catch(HttpRequestException) { await Task.Delay(1000); }
+    }
+    await Call("GET",users,401);
+    var hr=await Login("testHR");
+    foreach(var who in new[]{"testManager","testEmployee"})
+    {
+        var token=await Login(who);
+        await Call("GET",users,403,token);
+        await Call("GET",employees,403,token);
+    }
+    int empRole=await db.Roles.Where(r=>r.Name=="Employee").Select(r=>r.RoleId).SingleAsync();
+    int mgrRole=await db.Roles.Where(r=>r.Name=="Manager").Select(r=>r.RoleId).SingleAsync();
+    object NewUser(int roleId)=>new {fullName="Sample",email="sample@example.test",password=pw,companyId=b,roleId};
+    await Call("POST",users,403,hr,NewUser(mgrRole));
+    var sample=await Call("POST",users,201,hr,NewUser(empRole));
+    Check(sample["companyId"]!.GetValue<int>()==a,"HR creation scoped to own company");
+    int uid=sample["userId"]!.GetValue<int>();
+    var url=users+"/"+uid;
+    await Call("GET",url,200,hr);
+    await Call("GET",url,404,other);
+    await Call("PUT",url,204,hr,new{fullName="Sample edited",email="sample@example.test"});
+    await Call("PATCH",url+"/role",403,hr,new{roleId=mgrRole});
+    await Call("PATCH",url+"/role",204,second,new{roleId=mgrRole});
+    await Call("GET",url,404,hr);
+    await Call("PATCH",url+"/role",204,second,new{roleId=empRole});
+    var tokenBefore=await Login("sample");
+    await Call("PATCH",url+"/status",204,hr,new{status="Inactive"});
+    await Call("GET",users,401,tokenBefore);
+    await Call("PATCH",url+"/status",204,hr,new{status="Active"});
+    await Call("PATCH",users+"/"+replacement.UserId+"/status",400,admin,new{status="Inactive"});
+    var list=await Call("GET",users,200,hr);
+    Check(list.AsArray().Count>0 && list.AsArray().All(x=>x!["roleName"]!.ToString()=="Employee" && x["companyId"]!.GetValue<int>()==a),"HR sees own employees only");
+    object Staff(string title)=>new {departmentId=dept.DepartmentId,userId=uid,employeeNumber="TEST-3",jobTitle=title,status="Active",hiredOn=now.Date};
+    var staff=await Call("POST",employees,201,hr,Staff("Tester"));
+    var employeeUrl=employees+"/"+staff["employeeId"]!.GetValue<int>();
+    await Call("GET",employeeUrl,200,second);
+    await Call("GET",employeeUrl,404,other);
+    await Call("PUT",employeeUrl,404,other,Staff("Denied"));
+    await Call("DELETE",employeeUrl,404,other);
+    Check((await Call("GET",employees,200,other)).AsArray().Count==0,"no other company employees");
+    await Call("PUT",employeeUrl,204,hr,Staff("Updated"));
+    Check((await Call("GET",employeeUrl,200,hr))["jobTitle"]!.ToString()=="Updated","employee update saved");
+    await Call("DELETE",employeeUrl,204,hr);
+    Check(await db.Employees.AsNoTracking().AnyAsync(e=>e.UserId==uid && e.Status=="Inactive"),"employee deactivated");
+}
+finally
+{
+    if(!normal.HasExited) normal.Kill(true);
+}
