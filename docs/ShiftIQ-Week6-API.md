@@ -1,13 +1,17 @@
 # ShiftIQ | Week 6 Backend API inventory
-**Mohamed Gamal · 15 December 2026 · Draft for Wednesday review**
+**Mohamed Gamal · Company management & system rules · 16 December 2026**
 
-Scope: company management and rules, login, user and employee administration. Reviewed against [main at 7bb4139](https://github.com/mohamed572003/shift_iq/tree/7bb4139). Attendance is referenced only at the integration boundary. All 21 routes listed below are present in source. **No Week 6 runtime pass is claimed.** “Prior” means a response was observed in earlier local Swagger tests. “Pending” means this operation still needs an individual result. Repeat on the merged build before sign-off.
+## Verification
 
-## Integration issue W6-01 · Conditional 404
+[GitHub Actions run](https://github.com/mohamed572003/shift_iq/actions/runs/49905798679) · [Test source](https://github.com/mohamed572003/shift_iq/blob/0e9cf08/tests/CompanyRules/Smoke.cs.txt) · [Workflow](https://github.com/mohamed572003/shift_iq/blob/0e9cf08/.github/workflows/company-rules.yml)
 
-[Program.cs](https://github.com/mohamed572003/shift_iq/blob/7bb4139/Program.cs#L231-L300) restricts routes when FrontendIntegration:Enabled is true. Login is allowed. All 20 protected routes below return 404 ENDPOINT_NOT_AVAILABLE before controller authorization in that mode. Swagger is also disabled. The configured frontend origin is http://localhost:5173. The active setting on the demo machine is unknown.
+21 implemented routes, each exercised via HTTP against ASP.NET Core in Development using isolated SQL Server LocalDB. The run includes 106 assertions, counting repeated calls and database checks. The company tests run with frontend integration enabled. User and employee administration tests run in a second development process with integration disabled. These checks do not establish dashboard rendering or production readiness.
 
-**Reproduce in Development** with the same valid owner token, compare GET /api/companies/{ownId}/attendance-rules with the flag off and on. Record both results. Confirm required dashboard paths with the frontend team. Permit the agreed methods and typed paths explicitly, preserve controller authorization and the existing default deny. Recheck CORS preflight, authorized reads, unauthorized requests and cross-company denials with the flag on. A successful Swagger run with the flag off does not close this issue.
+## W6-01 · Company routes in frontend integration mode
+
+[Program.cs change](https://github.com/mohamed572003/shift_iq/commit/2880f43) adds the nine company method/path combinations to the existing allowlist. Use positive integer IDs and the paths below without trailing slashes. JWT, role and ownership checks still apply. The PUT preflight succeeded for http://localhost:5173. Unknown paths and unsupported methods remain blocked. Swagger is disabled in this mode.
+
+**Open for frontend matching** — With FrontendIntegration:Enabled set to true, GET /api/Users and GET /api/Employees return 404 ENDPOINT_NOT_AVAILABLE even with an Admin token. All management routes in those two controllers remain outside this allowlist. Compare actual dashboard requirements before changing their availability. Login is accessible in both modes.
 
 ## Conventions
 
@@ -19,15 +23,15 @@ A = Admin across companies. C = CompanyAdmin within their own company. O = C who
 
 | Function | Method and path | Access | Input | Success | Test evidence |
 |---|---|---|---|---|---|
-| List visible companies | GET /api/companies | A, C | None | 200 Company[] | Prior 200 before working-days change |
-| Company detail | GET /api/companies/{id} | A, C | id | 200 Company | Pending |
-| Create company and owner together | POST /api/companies | A | name, ownerFullName, ownerEmail, ownerPassword | 201 Company without createdAt, Location header | Prior 201 before working-days change |
-| Rename | PUT /api/companies/{id} | A | id, name | 204 | Prior rename and audit |
-| Suspend or reactivate | PATCH /api/companies/{id}/status | A | id, status Active or Suspended | 204 | Prior both states and rejected login |
-| Assign owner | PATCH /api/companies/{id}/owner | A | id, ownerUserId | 204 | Prior same ID only. Real transfer pending |
-| Read rules | GET /api/companies/{id}/attendance-rules | A, C | id | 200 Rules with companyId | Prior 200 |
-| Replace rules | PUT /api/companies/{id}/attendance-rules | A, O | id, Rules | 204 | Prior 204, read-back 200, invalid days 400 |
-| Read company audit history | GET /api/companies/{id}/audit-logs | A, O | id | 200 Audit[] | Prior 200 incl. old/new working days |
+| List visible companies | GET /api/companies | A, C | None | 200 Company[] | Pass · 200 owner sees own company only |
+| Company detail | GET /api/companies/{id} | A, C | id | 200 Company | Pass · 200 own, 404 foreign |
+| Create company and owner together | POST /api/companies | A | name, ownerFullName, ownerEmail, ownerPassword | 201 Company without createdAt, Location header | Pass · 201 for two companies |
+| Rename | PUT /api/companies/{id} | A | id, name | 204 | Pass · 204 Admin, 403 owner |
+| Suspend or reactivate | PATCH /api/companies/{id}/status | A | id, status Active or Suspended | 204 | Pass · 204 both states, suspended login and old token 401 |
+| Assign owner | PATCH /api/companies/{id}/owner | A | id, ownerUserId | 204 | Pass · 204 transfer, former owner loses privileged access |
+| Read rules | GET /api/companies/{id}/attendance-rules | A, C | id | 200 Rules with companyId | Pass · 200 scoped, 401 missing token, 403 role, 404 foreign |
+| Replace rules | PUT /api/companies/{id}/attendance-rules | A, O | id, Rules | 204 | Pass · 204 owner, 400 invalid days, 403 non-owner, 404 foreign |
+| Read company audit history | GET /api/companies/{id}/audit-logs | A, O | id | 200 Audit[] | Pass · 200 owner, 403 former owner, 404 foreign |
 
 Company = companyId, name, status, createdAt, ownerUserId (nullable on older companies), plus the four rule fields. New owners receive CompanyAdmin. Names up to 200 characters, email up to 320, owner password at least 8 characters and at most 72 UTF-8 bytes. Duplicate company name or owner email returns 409. Owner assignment requires an active CompanyAdmin in the same company. A non-owner C cannot update rules or read logs (403). A foreign company ID is scoped out (404).
 
@@ -52,13 +56,13 @@ Read scope R = Admin all, CompanyAdmin own company excluding global admins, HR o
 
 | Function | Method and path | Access | Input | Success | Test evidence |
 |---|---|---|---|---|---|
-| Sign in | POST /api/Auth/login | Public | email, password | 200 token, tokenType, expiresAt, user | Prior login and suspended-company 401 |
-| List users | GET /api/Users | R | None | 200 User[] | Prior scoped list |
-| User detail | GET /api/Users/{id} | R | id | 200 User | Pending |
-| Create account | POST /api/Users | W | fullName, email, password, companyId, roleId | 201 User | Prior 201 |
-| Edit profile | PUT /api/Users/{id} | W | id, fullName, email | 204 | Pending |
-| Change role | PATCH /api/Users/{id}/role | Admin or CompanyAdmin within W | id, roleId | 204 | Pending |
-| Activate or disable | PATCH /api/Users/{id}/status | W | id, status Active or Inactive | 204 | Prior 204 and old-token 401 |
+| Sign in | POST /api/Auth/login | Public | email, password | 200 token, tokenType, expiresAt, user | Pass · 200 active and 401 suspended |
+| List users | GET /api/Users | R | None | 200 User[] | Pass · 200 HR sees own employees, 403 Manager/Employee, 401 missing token |
+| User detail | GET /api/Users/{id} | R | id | 200 User | Pass · 200 HR, 404 foreign and out-of-role |
+| Create account | POST /api/Users | W | fullName, email, password, companyId, roleId | 201 User | Pass · 201 HR scoped to own company, 403 manager creation |
+| Edit profile | PUT /api/Users/{id} | W | id, fullName, email | 204 | Pass · 204 HR |
+| Change role | PATCH /api/Users/{id}/role | Admin or CompanyAdmin within W | id, roleId | 204 | Pass · 204 CompanyAdmin, 403 HR |
+| Activate or disable | PATCH /api/Users/{id}/status | W | id, status Active or Inactive | 204 | Pass · 204 HR, stale token 401, owner deactivation 400 |
 
 User = userId, fullName, email, companyId, roleId, roleName, status. Login user omits roleName and status. Non-admin creation uses the JWT company. Invalid roles can return 400, forbidden target roles 403, duplicate email 409. Users cannot change their own role or status. Transfer ownership before disabling an owner. No audit writes were identified in the reviewed UsersController. Confirm audit scope for role and status changes.
 
@@ -68,23 +72,28 @@ E = Admin across companies, CompanyAdmin and HR within their own company. The [s
 
 | Function | Method and path | Access | Input | Success | Test evidence |
 |---|---|---|---|---|---|
-| List employees | GET /api/Employees | E | None | 200 Employee[] | Prior 200 |
-| Employee detail | GET /api/Employees/{id} | E | id | 200 Employee | Pending |
-| Create employee | POST /api/Employees | E | Fields plus userId | 201 Employee | Prior 201 |
-| Update employee | PUT /api/Employees/{id} | E | id, Fields | 204 | Pending |
-| Deactivate employee | DELETE /api/Employees/{id} | E | id | 204 | Pending |
+| List employees | GET /api/Employees | E | None | 200 Employee[] | Pass · 200 empty for other company, 403 Manager/Employee |
+| Employee detail | GET /api/Employees/{id} | E | id | 200 Employee | Pass · 200 same company, 404 foreign |
+| Create employee | POST /api/Employees | E | Fields plus userId | 201 Employee | Pass · 201 HR |
+| Update employee | PUT /api/Employees/{id} | E | id, Fields | 204 | Pass · 204 HR with read-back, 404 foreign |
+| Deactivate employee | DELETE /api/Employees/{id} | E | id | 204 | Pass · 204 HR with database check, 404 foreign |
 
 Fields = departmentId, employeeNumber, jobTitle, status (Active or Inactive), hiredOn (ISO date). Employee = Fields plus userId and employeeId. The linked user must be HR, Manager or Employee. A department from another company is invalid. Delete preserves the employee record and sets its status to Inactive.
 
-## Friday acceptance tests · All pending on Week 6 build
+## Company rules evidence
 
-Use isolated test data. Record build SHA, environment, account role, before/after settings, HTTP status and actual response. Never attach credentials, bearer tokens or Swagger Curl output. Restore original settings after the run.
+| Scenario | Observed result |
+|---|---|
+| GPS accuracy | 110 m reported against a 100 m maximum returned 400 LOW_ACCURACY. |
+| Geofence | At about 150 m from a fixed branch, a company radius of 100 m returned 400 OUTSIDE_GEOFENCE. Changing it to 200 m allowed check-in. The branch radius stayed at 500 m. |
+| Grace period | Two employees checked into the same shift about 20 minutes after start. With company grace at 15 minutes the database stored Late. With 30 minutes it stored On Time. Shift grace stayed at 60 minutes. |
+| Tenant boundary | A foreign read and write returned 404. The second company’s complete rules response was unchanged after the first company’s updates. |
+| Ownership and suspension | Owner transfer removed the previous owner’s privileged access. Suspension invalidated an existing token while suspended and blocked login. Login succeeded after reactivation. |
+| Audit trail | The run found all five company event types and verified the actor and old/new grace values on the latest rules change. |
+| Working days | Duplicate and out-of-range days returned 400. Absence and streak calculations for a rest day still need a separate workflow test with the attendance team. |
 
-1. **Radius** — Use an active employee, an effective assignment during its shift, and the team’s Development device/QR fixture. Hold branch, coordinates (~150 m away) and accuracy (e.g. 10 m) constant. With company radius 100 m expect 400 OUTSIDE_GEOFENCE. Change only radius to 200 m and retry the rejected attempt. Expect 200 and a persisted attendance record. Keep branch radius unchanged.
-2. **Grace** — Use two comparable employees with separate unused assignments for the same shift. At 18–19 minutes after start, use 15 minutes grace for the first (Late), then 25 minutes for the second (On Time). Keep shift grace fixed. Compare actual timestamps. Exactly at the grace cutoff is On Time. Duplicate check-in can produce 409 and cannot prove the rule.
-3. **Accuracy and workdays** — With a 100 m accuracy limit, reported 110 m should return 400 LOW_ACCURACY. Verify a non-working date is skipped in absence and streak calculations. Do not infer a blanket check-in ban from a rest day.
-4. **Isolation** — Capture company B rules with B’s owner. Update A as A’s owner. Verify B unchanged. As A’s owner request B rules, update B rules with a valid body and request B logs. Expect 404 each and no mutation. Verify non-owner CompanyAdmin can read own rules but receives 403 for PUT and logs. HR, Manager and Employee should get 403 for company routes. Missing token should yield 401. Use normal Development mode first to avoid confusing integration-mode 404s.
-5. **Ownership and audit** — Transfer an isolated test company to a second active CompanyAdmin in the same company. Confirm previous owner loses owner-only rights and the new owner gains them. Verify old/new IDs, actor and UTC time. Repeat for the five company actions. Denied requests must not appear as successful writes. Restore the original owner.
-6. **Suspension** — With a disposable company, verify both new login and a previously issued non-admin token fail while suspended. Reactivate with Admin. Recheck access.
+[Check-in implementation](https://github.com/mohamed572003/shift_iq/blob/0e9cf08/Controllers/AttendanceController.cs#L186-L484) uses the branch company’s active rules. The endpoint is limited to Development and uses demo QR/device validation. These tests use synthetic coordinates and the demo fixture.
 
-**Boundary evidence** — [Check-in](https://github.com/mohamed572003/shift_iq/blob/7bb4139/Controllers/AttendanceController.cs#L186-L484) is Development-only. It reads active-company rules by branch company ID, checks accuracy and distance, then compares local time with shift start plus company grace. [Absence](https://github.com/mohamed572003/shift_iq/blob/7bb4139/Services/AttendanceAbsenceService.cs) and [streak](https://github.com/mohamed572003/shift_iq/blob/7bb4139/Services/AttendanceStreakService.cs) use IsWorkingDay. These are source findings, pending runtime confirmation.
+Re-run **Company rules integration** from GitHub Actions on main. The workflow starts a fresh SQL LocalDB instance, migrates the schema and creates synthetic records. No personal database backup or account credentials are required.
+
+Build follow-up: NuGet reported NU1903 for Microsoft.Bcl.Cryptography 10.0.2 in the first run. Review the shared dependency separately with the maintainers. [Advisory](https://github.com/advisories/GHSA-jhxf-6qff-p2jg)
