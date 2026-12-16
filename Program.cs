@@ -248,7 +248,17 @@ if (frontendIntegrationEnabled)
         "GET /api/attendance/today",
         "POST /api/attendance/check-in",
         "POST /api/attendance/check-out",
-        "GET /api/attendance/history"
+        "GET /api/attendance/history",
+
+        "GET /api/companies",
+        "POST /api/companies",
+        "GET /api/companies/{id}",
+        "PUT /api/companies/{id}",
+        "PATCH /api/companies/{id}/status",
+        "PATCH /api/companies/{id}/owner",
+        "GET /api/companies/{id}/attendance-rules",
+        "PUT /api/companies/{id}/attendance-rules",
+        "GET /api/companies/{id}/audit-logs"
     };
 
     app.Use(async (context, next) =>
@@ -264,6 +274,22 @@ if (frontendIntegrationEnabled)
             method = context.Request.Headers[
                 "Access-Control-Request-Method"
             ].ToString();
+        }
+
+        // Match only the company ID segment. Controller authorization still applies.
+        const string companyPrefix = "/api/companies/";
+        if (path.StartsWith(companyPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            var parts = path.Split('/');
+            if (!int.TryParse(parts[3], out int companyId) || companyId <= 0)
+            {
+                path = string.Empty;
+            }
+            else
+            {
+                parts[3] = "{id}";
+                path = string.Join("/", parts);
+            }
         }
 
         var endpoint = $"{method} {path}";
