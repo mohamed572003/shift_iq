@@ -1,0 +1,61 @@
+name: Company rules integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/company-rules.yml'
+      - 'tests/CompanyRules/**'
+
+permissions:
+  contents: read
+
+jobs:
+  company-rules:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      ASPNETCORE_ENVIRONMENT: Development
+      FrontendIntegration__Enabled: 'true'
+      ConnectionStrings__DefaultConnection: 'Server=(localdb)\MSSQLLocalDB;Database=ShiftIQ_Rules_Test;Integrated Security=true;TrustServerCertificate=true'
+      Jwt__Issuer: ShiftIQ.Test
+      Jwt__Audience: ShiftIQ.TestClient
+      Jwt__ExpiryMinutes: '15'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build API and run isolated HTTP checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:Jwt__Key = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+          $env:TEST_PASSWORD = [Guid]::NewGuid().ToString('N') + 'Aa!2'
+          $project = Join-Path $env:RUNNER_TEMP 'RulesTest'
+          $api = Join-Path $PWD 'ShiftIQ.API.csproj'
+          sqllocaldb start MSSQLLocalDB
+          dotnet new console -n RulesTest -o $project --framework net10.0 --no-restore
+          Copy-Item tests/CompanyRules/Smoke.cs.txt (Join-Path $project 'Program.cs')
+          dotnet add $project reference $api
+          dotnet build $project -c Release
+          dotnet run --project $project --no-build -c Release -- seed
+          $server = Start-Process dotnet -ArgumentList @('bin/Release/net10.0/ShiftIQ.API.dll','--urls','http://127.0.0.1:5287') -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/api.log" -RedirectStandardError "$env:RUNNER_TEMP/api-errors.log"
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 45; $i++) {
+              if ($server.HasExited) { throw "API stopped with code $($server.ExitCode)" }
+              try {
+                $r = Invoke-WebRequest 'http://127.0.0.1:5287/api/attendance/today' -SkipHttpErrorCheck -TimeoutSec 3
+                if ($r.StatusCode -eq 401) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready) { throw 'API startup check failed' }
+            dotnet run --project $project --no-build -c Release -- verify
+          } finally {
+            if (!$server.HasExited) { Stop-Process -Id $server.Id -Force }
+          }
