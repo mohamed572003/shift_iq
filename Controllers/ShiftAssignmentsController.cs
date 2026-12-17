@@ -1,4 +1,4 @@
-﻿
+
 using Microsoft.AspNetCore.Mvc;
 using ShiftIQ.API.DTOs.Shifts;
 using ShiftIQ.API.Services;
@@ -6,6 +6,7 @@ using ShiftIQ.API.Services;
 namespace ShiftIQ.API.Controllers
 {
     [ApiController]
+    [Microsoft.AspNetCore.Authorization.Authorize(Roles = "CompanyAdmin,HR")]
     [Route("api/[controller]")]
     public class ShiftAssignmentsController : ControllerBase
     {
