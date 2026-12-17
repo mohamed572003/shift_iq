@@ -140,6 +140,77 @@ var latest=audit.First(row=>row?["action"]?.ToString()=="UpdateAttendanceRules")
 var data=JsonNode.Parse(latest["details"]!.ToString())!;
 Check(latest["userId"]!.GetValue<int>()==replacement.UserId && data["OldRules"]!["GracePeriodMinutes"]!.GetValue<int>()==15 && data["NewRules"]!["GracePeriodMinutes"]!.GetValue<int>()==30,"audit actor and grace change");
     
+
+// Organization and report acceptance tests in integration mode.
+const string branches="/api/branches", departments="/api/departments";
+var people=await Login("testHR");
+var ordinary=await Login("testEmployee");
+await Call("GET",branches,403,ordinary);
+object Site(string name)=>new {companyId=a,name,latitude=30m,longitude=31m,geofenceRadiusMeters=100};
+var loc=(await Call("POST",branches,201,people,Site("North")))["branchId"]!.GetValue<int>();
+var siteUrl=branches+"/"+loc;
+await Call("GET",branches,200,second);
+await Call("GET",siteUrl,404,other);
+await Call("GET",siteUrl,200,people);
+await Call("PUT",siteUrl,204,people,Site("North, HQ"));
+var unit=(await Call("POST",departments,201,people,new{branchId=loc,name="Office"}))["departmentId"]!.GetValue<int>();
+var unitUrl=departments+"/"+unit;
+await Call("GET",departments+"?branchId="+loc,200,people);
+await Call("GET",unitUrl,200,people);
+await Call("GET",unitUrl,404,other);
+await Call("PUT",unitUrl,204,people,new{name="Sales"});
+await Call("DELETE",departments+"/"+dept.DepartmentId,409,people);
+var worker=await Account("nighttester","Employee",a);
+var nightWorker=new Employee{DepartmentId=unit,UserId=worker.UserId,EmployeeNumber="NIGHT1",JobTitle="Test",Status="Active",HiredOn=now.Date.AddDays(-30)};
+db.Employees.Add(nightWorker);
+await db.SaveChangesAsync();
+string q="?companyId="+a, shifts="/api/Shifts", assignments="/api/ShiftAssignments";
+object ShiftBody(string name)=>new {companyId=a,name,startTime="22:00:00",endTime="06:00:00",gracePeriodMinutes=15,isActive=true};
+await Call("GET",shifts+q,403,ordinary);
+await Call("GET",shifts+q,404,other);
+await Call("GET",shifts+q,200,people);
+var nightId=(await Call("POST",shifts,201,people,ShiftBody("Night")))["shiftId"]!.GetValue<int>();
+var nightUrl=shifts+"/"+nightId+q;
+await Call("GET",nightUrl,200,people);
+await Call("PUT",nightUrl,200,people,ShiftBody("Overnight"));
+var firstDay=now.Date.AddDays(-7);
+var req=new{shiftId=nightId,employeeId=nightWorker.EmployeeId,effectiveFrom=firstDay};
+var aid=(await Call("POST",assignments+q,201,people,req))["assignmentId"]!.GetValue<int>();
+await Call("POST",assignments+q,409,people,req);
+await Call("GET",assignments+q,200,people);
+await Call("GET",assignments+"/employee/"+nightWorker.EmployeeId+q,200,people);
+await Call("PUT",assignments+"/"+aid+"/end"+q,200,people,new{effectiveTo=firstDay.AddDays(2)});
+DateTime AsUtc(DateTime date)=>TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(date,DateTimeKind.Unspecified),TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time"));
+db.Attendances.Add(new Attendance{ShiftAssignmentId=aid,CheckInAt=AsUtc(firstDay.AddHours(22.5)),CheckOutAt=AsUtc(firstDay.AddHours(31.5)),Status="Late",VerificationStatus="Pending",GpsAccuracyM=10,CheckInLatitude=30,CheckInLongitude=31});
+db.LeaveRequests.Add(new LeaveRequest{EmployeeId=nightWorker.EmployeeId,StartDate=firstDay.AddDays(1),EndDate=firstDay.AddDays(1),Reason="Test",Status="Approved",CreatedAt=DateTime.UtcNow});
+await db.SaveChangesAsync();
+const string report="/api/reports/attendance";
+var period=$"?from={firstDay:yyyy-MM-dd}&to={firstDay.AddDays(2):yyyy-MM-dd}";
+await Call("GET",report+period,403,ordinary);
+await Call("GET",report+"?from=2026-01-02&to=2026-01-01",400,people);
+foreach(var filter in new[]{"&employeeId="+nightWorker.EmployeeId,"&departmentId="+unit,"&branchId="+loc})
+{
+    var payload=await Call("GET",report+period+filter,200,people);
+    var sums=payload["summary"]!;
+    Check(sums["present"]!.GetValue<int>()==1 && sums["late"]!.GetValue<int>()==1 &&
+        sums["approvedLeave"]!.GetValue<int>()==1 && sums["absent"]!.GetValue<int>()==1 &&
+        sums["workedMinutes"]!.GetValue<int>()==540 && sums["overtimeMinutes"]!.GetValue<int>()==60,
+        "overnight totals "+filter);
+}
+Check((await Call("GET",report+period,200,other))["rows"]!.AsArray().Count==0,"isolated reports");
+using(var exportReq=new HttpRequestMessage(HttpMethod.Get,report+"/export"+period+"&branchId="+loc))
+{
+    exportReq.Headers.Authorization=new("Bearer",second);
+    using var csv=await client.SendAsync(exportReq);
+    var lines=await csv.Content.ReadAsStringAsync();
+    Check(csv.IsSuccessStatusCode && csv.Content.Headers.ContentType?.MediaType=="text/csv" &&
+        lines.Contains("\"North, HQ\"") && lines.Contains(",540,60") && lines.Split('\n',StringSplitOptions.RemoveEmptyEntries).Length==4,"CSV content and quoting");
+}
+await Call("DELETE",nightUrl,200,people);
+var emptyId=(await Call("POST",departments,201,people,new{branchId=loc,name="Unused"}))["departmentId"]!.GetValue<int>();
+await Call("DELETE",departments+"/"+emptyId,204,people);
+await Call("DELETE",siteUrl,204,people);
+
 // Verify administration separately without changing the integration allowlist.
 const string users="/api/Users", employees="/api/Employees";
 await Call("GET",users,404,admin);
