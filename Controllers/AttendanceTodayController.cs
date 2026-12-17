@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using ShiftIQ.API.Data;
+using ShiftIQ.API.Services;
 using System.Security.Claims;
 
 namespace ShiftIQ.API.Controllers
@@ -47,12 +48,8 @@ namespace ShiftIQ.API.Controllers
                 return Forbid();
             }
 
-            var timeZone =
-                TimeZoneInfo.FindSystemTimeZoneById(
-                    "Egypt Standard Time");
-
-            var now = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.UtcNow, timeZone);
+            var now = AttendanceTimingService.ToLocal(
+                DateTime.UtcNow);
 
             var assignments = await _db.ShiftAssignments
                 .AsNoTracking()
@@ -64,41 +61,20 @@ namespace ShiftIQ.API.Controllers
                 .ToListAsync();
 
             var currentAssignment = assignments
-                .Select(a =>
+                .Select(a => new
                 {
-                    var start =
-                        now.Date.Add(a.Shift.StartTime);
+                    Assignment = a,
 
-                    if (a.Shift.StartTime > a.Shift.EndTime &&
-                        now.TimeOfDay <= a.Shift.EndTime)
-                    {
-                        start = start.AddDays(-1);
-                    }
-
-                    var end =
-                        start.Date.Add(a.Shift.EndTime);
-
-                    if (a.Shift.StartTime > a.Shift.EndTime)
-                    {
-                        end = end.AddDays(1);
-                    }
-
-                    return new
-                    {
-                        Assignment = a,
-                        Start = start,
-                        End = end
-                    };
+                    Start = AttendanceTimingService.FindShiftStart(
+                        now,
+                        a.Shift.StartTime,
+                        a.Shift.EndTime,
+                        a.EffectiveFrom,
+                        a.EffectiveTo)
                 })
-                .Where(a =>
-                    now >= a.Start &&
-                    now <= a.End &&
-                    a.Start.Date >=
-                        a.Assignment.EffectiveFrom.Date &&
-                    (!a.Assignment.EffectiveTo.HasValue ||
-                     a.Start.Date <=
-                        a.Assignment.EffectiveTo.Value.Date))
-                .OrderByDescending(a => a.Start)
+                .Where(a => a.Start.HasValue)
+                .OrderByDescending(a => a.Start!.Value <= now)
+                .ThenByDescending(a => a.Start)
                 .ThenByDescending(a =>
                     a.Assignment.AssignmentId)
                 .FirstOrDefault();

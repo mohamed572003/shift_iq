@@ -23,9 +23,6 @@ namespace shiftIQ.API.Controllers
         private readonly AttendancePointsService _pointsService;
         private readonly AttendanceRulesService _rulesService;
 
-        private static readonly TimeZoneInfo WorkTimeZone =
-            TimeZoneInfo.FindSystemTimeZoneById("Egypt Standard Time");
-
         public AttendanceController(
             AppDbContext db,
             IWebHostEnvironment env,
@@ -36,22 +33,6 @@ namespace shiftIQ.API.Controllers
             _env = env;
             _pointsService = pointsService;
             _rulesService = rulesService;
-        }
-
-        // Convert UTC to Egypt local time
-        private static DateTime ToLocal(DateTime utc)
-        {
-            return TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.SpecifyKind(utc, DateTimeKind.Utc),
-                WorkTimeZone);
-        }
-
-        // Convert local time to UTC
-        private static DateTime ToUtc(DateTime local)
-        {
-            return TimeZoneInfo.ConvertTimeToUtc(
-                DateTime.SpecifyKind(local, DateTimeKind.Unspecified),
-                WorkTimeZone);
         }
 
         // Calculate distance between GPS coordinates
@@ -80,33 +61,18 @@ namespace shiftIQ.API.Controllers
             return EarthRadiusMeters * c;
         }
 
-        // Calculate shift start, including overnight shifts
-        private static DateTime GetShiftStart(
-            DateTime localTime, Shift shift)
+        // Resolve shift occurrence
+        private static DateTime? ResolveShiftStart(
+            DateTime localTime,
+            ShiftAssignment assignment,
+            Shift shift)
         {
-            var start = localTime.Date.Add(shift.StartTime);
-
-            if (shift.StartTime > shift.EndTime &&
-                localTime.TimeOfDay <= shift.EndTime)
-            {
-                start = start.AddDays(-1);
-            }
-
-            return start;
-        }
-
-        // Calculate shift end
-        private static DateTime GetShiftEnd(
-            DateTime shiftStart, Shift shift)
-        {
-            var end = shiftStart.Date.Add(shift.EndTime);
-
-            if (shift.StartTime > shift.EndTime)
-            {
-                end = end.AddDays(1);
-            }
-
-            return end;
+            return AttendanceTimingService.FindShiftStart(
+                localTime,
+                shift.StartTime,
+                shift.EndTime,
+                assignment.EffectiveFrom,
+                assignment.EffectiveTo);
         }
 
         // Get employee identity from JWT
@@ -207,15 +173,13 @@ namespace shiftIQ.API.Controllers
             int companyId =
                 int.Parse(User.FindFirst("companyId")!.Value);
 
-            var now = DateTime.UtcNow;
-            var localNow = ToLocal(now);
-
             // Temporary QR validation
             if (request.QrToken != "TEST-QR-001")
             {
                 return Unauthorized(new
                 {
-                    message = "Invalid QR token."
+                    message = "Invalid QR token.",
+                    errorCode = "QR_INVALID"
                 });
             }
 
@@ -224,17 +188,40 @@ namespace shiftIQ.API.Controllers
             {
                 return Unauthorized(new
                 {
-                    message = "Device is not trusted."
+                    message = "Device is not trusted.",
+                    errorCode = "DEVICE_UNKNOWN"
                 });
             }
 
+            // Validate GPS input
             if (!request.Latitude.HasValue ||
                 !request.Longitude.HasValue ||
                 !request.AccuracyMeters.HasValue)
             {
                 return BadRequest(new
                 {
-                    message = "GPS location and accuracy are required."
+                    message = "GPS location and accuracy are required.",
+                    errorCode = "GPS_REQUIRED"
+                });
+            }
+
+            double latitude = request.Latitude.Value;
+            double longitude = request.Longitude.Value;
+            double accuracy = request.AccuracyMeters.Value;
+
+            if (!double.IsFinite(latitude) ||
+                !double.IsFinite(longitude) ||
+                !double.IsFinite(accuracy) ||
+                latitude < -90 ||
+                latitude > 90 ||
+                longitude < -180 ||
+                longitude > 180 ||
+                accuracy < 0)
+            {
+                return BadRequest(new
+                {
+                    message = "Invalid GPS coordinates or accuracy.",
+                    errorCode = "INVALID_GPS"
                 });
             }
 
@@ -280,7 +267,8 @@ namespace shiftIQ.API.Controllers
                     return NotFound(new
                     {
                         message =
-                            "Employee or shift assignment not found."
+                            "Employee or shift assignment not found.",
+                        errorCode = "NO_SHIFT"
                     });
                 }
 
@@ -293,7 +281,8 @@ namespace shiftIQ.API.Controllers
                     return BadRequest(new
                     {
                         message =
-                            "Employee, shift or branch is invalid."
+                            "Employee, shift or branch is invalid.",
+                        errorCode = "NO_SHIFT"
                     });
                 }
 
@@ -315,60 +304,55 @@ namespace shiftIQ.API.Controllers
                 double maxGpsAccuracy =
                     (double)rules.MaxGpsAccuracyMeters;
 
-                if (request.AccuracyMeters.Value > maxGpsAccuracy)
+                if (accuracy > maxGpsAccuracy)
                 {
                     return BadRequest(new
                     {
                         message =
                             "GPS accuracy is too low. Please retry.",
                         errorCode = "LOW_ACCURACY",
-                        accuracyMeters =
-                            request.AccuracyMeters.Value,
+                        accuracyMeters = accuracy,
                         maxAllowedAccuracyMeters =
                             maxGpsAccuracy
                     });
                 }
 
-                // Calculate shift period
-                var shiftStart =
-                    GetShiftStart(localNow, data.Shift);
+                var now = DateTime.UtcNow;
+
+                var localNow =
+                    AttendanceTimingService.ToLocal(now);
+
+                // Resolve current shift including early check-in
+                var resolvedStart = ResolveShiftStart(
+                    localNow,
+                    data.Assignment,
+                    data.Shift);
+
+                if (!resolvedStart.HasValue)
+                {
+                    return BadRequest(new
+                    {
+                        message =
+                            "Check-in is outside the scheduled shift.",
+                        errorCode = "NO_SHIFT"
+                    });
+                }
+
+                var shiftStart = resolvedStart.Value;
 
                 var shiftEnd =
-                    GetShiftEnd(shiftStart, data.Shift);
-
-                // Validate assignment dates
-                if (shiftStart.Date <
-                    data.Assignment.EffectiveFrom.Date ||
-                    (data.Assignment.EffectiveTo.HasValue &&
-                     shiftStart.Date >
-                     data.Assignment.EffectiveTo.Value.Date))
-                {
-                    return BadRequest(new
-                    {
-                        message =
-                            "Shift assignment is not effective."
-                    });
-                }
-
-                // Validate shift time
-                if (localNow < shiftStart ||
-                    localNow > shiftEnd)
-                {
-                    return BadRequest(new
-                    {
-                        message =
-                            "Check-in is outside the scheduled shift."
-                    });
-                }
+                    AttendanceTimingService.GetShiftEnd(
+                        shiftStart,
+                        data.Shift.StartTime,
+                        data.Shift.EndTime);
 
                 // Calculate distance from actual branch
                 double distance = CalculateDistance(
-                    request.Latitude.Value,
-                    request.Longitude.Value,
+                    latitude,
+                    longitude,
                     (double)data.Branch.Latitude,
                     (double)data.Branch.Longitude);
 
-                // Use company geofence radius
                 double allowedRadius =
                     (double)rules.GeofenceRadiusMeters;
 
@@ -384,42 +368,53 @@ namespace shiftIQ.API.Controllers
                     });
                 }
 
-                // Prevent duplicate check-in
-                var startUtc = ToUtc(shiftStart);
+                // Search candidate records around the shift.
+                // Use a wider UTC range to cover midnight and DST.
+                var searchStartUtc =
+                    DateTime.SpecifyKind(
+                        shiftStart.Date.AddDays(-2),
+                        DateTimeKind.Utc);
 
-                var nextStartUtc =
-                    ToUtc(shiftStart.AddDays(1));
+                var searchEndUtc =
+                    DateTime.SpecifyKind(
+                        shiftEnd.Date.AddDays(2),
+                        DateTimeKind.Utc);
 
+                var existingCheckIns =
+                    await _db.Attendances
+                        .AsNoTracking()
+                        .Where(a =>
+                            a.ShiftAssignmentId ==
+                                request.ShiftAssignmentId &&
+                            a.CheckInAt >= searchStartUtc &&
+                            a.CheckInAt < searchEndUtc)
+                        .Select(a => a.CheckInAt)
+                        .ToListAsync();
+
+                // Prevent duplicate check-in for the same occurrence
                 bool alreadyExists =
-                    await _db.Attendances.AnyAsync(a =>
-                        a.ShiftAssignmentId ==
-                            request.ShiftAssignmentId &&
-                        a.CheckInAt >= startUtc &&
-                        a.CheckInAt < nextStartUtc);
+                    existingCheckIns.Any(checkIn =>
+                        ResolveShiftStart(
+                            AttendanceTimingService.ToLocal(checkIn),
+                            data.Assignment,
+                            data.Shift) == shiftStart);
 
                 if (alreadyExists)
                 {
                     return Conflict(new
                     {
                         message =
-                            "Attendance already recorded for this shift today."
+                            "Attendance already recorded for this shift today.",
+                        errorCode = "DUPLICATE_CHECKIN"
                     });
                 }
 
-                // Calculate On Time or Late
-                var allowedTime = shiftStart.AddMinutes(
-                    rules.GracePeriodMinutes);
-
-                string status;
-
-                if (localNow > allowedTime)
-                {
-                    status = "Late";
-                }
-                else
-                {
-                    status = "On Time";
-                }
+                // Calculate Early, On Time or Late
+                string status =
+                    AttendanceTimingService.GetAttendanceStatus(
+                        localNow,
+                        shiftStart,
+                        rules.GracePeriodMinutes);
 
                 // Create attendance record
                 var attendance = new Attendance
@@ -428,12 +423,9 @@ namespace shiftIQ.API.Controllers
                         data.Assignment.AssignmentId,
                     CheckInAt = now,
                     CheckOutAt = null,
-                    CheckInLatitude =
-                        (decimal)request.Latitude.Value,
-                    CheckInLongitude =
-                        (decimal)request.Longitude.Value,
-                    GpsAccuracyM =
-                        (decimal)request.AccuracyMeters.Value,
+                    CheckInLatitude = (decimal)latitude,
+                    CheckInLongitude = (decimal)longitude,
+                    GpsAccuracyM = (decimal)accuracy,
                     Status = status,
                     VerificationStatus = "Pending"
                 };
@@ -443,18 +435,31 @@ namespace shiftIQ.API.Controllers
 
                 await _db.SaveChangesAsync();
 
-                // Record attendance points
-                bool isOnTime =
-                    attendance.Status == "On Time";
+                // Use centralized attendance points rules
+                var points =
+                    AttendancePointsService.GetAttendancePoints(
+                        attendance.Status);
+
+                bool hasGreenPoints =
+                    points.GreenPoints > 0;
 
                 var pointTransaction = new PointTransaction
                 {
                     EmployeeId = data.Assignment.EmployeeId,
-                    Points = isOnTime ? 10 : -5,
-                    PointColor = isOnTime ? "Green" : "Red",
+
+                    Points = hasGreenPoints
+                        ? points.GreenPoints
+                        : points.RedPoints,
+
+                    PointColor = hasGreenPoints
+                        ? AttendancePointsService.Green
+                        : AttendancePointsService.Red,
+
                     TransactionType = "Attendance",
+
                     Reason =
                         $"Check-in #{attendance.AttendanceId}: {attendance.Status}",
+
                     CreatedAt = now
                 };
 
@@ -477,7 +482,8 @@ namespace shiftIQ.API.Controllers
             {
                 return StatusCode(503, new
                 {
-                    message = "Database is busy. Please retry."
+                    message = "Database is busy. Please retry.",
+                    errorCode = "DATABASE_BUSY"
                 });
             }
         }
@@ -514,7 +520,8 @@ namespace shiftIQ.API.Controllers
                 {
                     return NotFound(new
                     {
-                        message = "No check-in record found."
+                        message = "No check-in record found.",
+                        errorCode = "CHECKOUT_WITHOUT_CHECKIN"
                     });
                 }
 
@@ -522,26 +529,29 @@ namespace shiftIQ.API.Controllers
                 {
                     return Conflict(new
                     {
-                        message = "Check-out already recorded."
+                        message = "Check-out already recorded.",
+                        errorCode = "DUPLICATE_CHECKOUT"
                     });
                 }
 
-                var shift = await (
-                    from assignment in _db.ShiftAssignments
-                    join s in _db.Shifts
-                        on assignment.ShiftId equals s.ShiftId
-                    where assignment.AssignmentId ==
-                          request.ShiftAssignmentId
-                    select s)
-                    .FirstOrDefaultAsync();
+                var assignment =
+                    await _db.ShiftAssignments
+                        .AsNoTracking()
+                        .Include(a => a.Shift)
+                        .FirstOrDefaultAsync(a =>
+                            a.AssignmentId ==
+                            request.ShiftAssignmentId);
 
-                if (shift == null)
+                if (assignment == null)
                 {
                     return NotFound(new
                     {
-                        message = "Shift not found."
+                        message = "Shift not found.",
+                        errorCode = "NO_SHIFT"
                     });
                 }
+
+                var shift = assignment.Shift;
 
                 var now = DateTime.UtcNow;
 
@@ -550,28 +560,59 @@ namespace shiftIQ.API.Controllers
                     return BadRequest(new
                     {
                         message =
-                            "Check-out must be after check-in."
+                            "Check-out must be after check-in.",
+                        errorCode = "INVALID_CHECKOUT_TIME"
                     });
                 }
 
-                var shiftStart = GetShiftStart(
-                    ToLocal(attendance.CheckInAt), shift);
+                var localCheckIn =
+                    AttendanceTimingService.ToLocal(
+                        attendance.CheckInAt);
 
-                // Prevent closing old attendance records
-                if (ToLocal(now) >= shiftStart.AddDays(1))
+                var shiftStart = ResolveShiftStart(
+                    localCheckIn,
+                    assignment,
+                    shift);
+
+                if (!shiftStart.HasValue)
                 {
                     return Conflict(new
                     {
                         message =
-                            "Old attendance requires a correction request."
+                            "Attendance requires a correction request.",
+                        errorCode = "CORRECTION_REQUIRED"
+                    });
+                }
+
+                var localNow =
+                    AttendanceTimingService.ToLocal(now);
+
+                // Prevent closing old attendance records
+                if (localNow >= shiftStart.Value.AddDays(1))
+                {
+                    return Conflict(new
+                    {
+                        message =
+                            "Old attendance requires a correction request.",
+                        errorCode = "CORRECTION_REQUIRED"
                     });
                 }
 
                 attendance.CheckOutAt = now;
 
+                // Refund a missing checkout penalty if one exists.
+                // Attach the assignment for points recalculation.
+                attendance.ShiftAssignment = assignment;
+
+                await _pointsService
+                    .RecalculateAttendancePointsAsync(attendance);
+
                 await _db.SaveChangesAsync();
 
                 await transaction.CommitAsync();
+
+                // Avoid adding navigation data to the response
+                attendance.ShiftAssignment = null!;
 
                 return Ok(new
                 {
@@ -584,7 +625,8 @@ namespace shiftIQ.API.Controllers
             {
                 return StatusCode(503, new
                 {
-                    message = "Database is busy. Please retry."
+                    message = "Database is busy. Please retry.",
+                    errorCode = "DATABASE_BUSY"
                 });
             }
         }
@@ -624,7 +666,9 @@ namespace shiftIQ.API.Controllers
             if (!employeeId.HasValue)
                 return Forbid();
 
-            var localNow = ToLocal(DateTime.UtcNow);
+            var localNow =
+                AttendanceTimingService.ToLocal(
+                    DateTime.UtcNow);
 
             var records = await (
                 from attendance in MyAttendance(employeeId.Value)
@@ -637,6 +681,7 @@ namespace shiftIQ.API.Controllers
                 select new
                 {
                     Attendance = attendance,
+                    Assignment = assignment,
                     Shift = shift
                 })
                 .AsNoTracking()
@@ -648,13 +693,22 @@ namespace shiftIQ.API.Controllers
             foreach (var item in records)
             {
                 var localCheckIn =
-                    ToLocal(item.Attendance.CheckInAt);
+                    AttendanceTimingService.ToLocal(
+                        item.Attendance.CheckInAt);
 
-                var shiftStart =
-                    GetShiftStart(localCheckIn, item.Shift);
+                var shiftStart = ResolveShiftStart(
+                    localCheckIn,
+                    item.Assignment,
+                    item.Shift);
+
+                if (!shiftStart.HasValue)
+                    continue;
 
                 var shiftEnd =
-                    GetShiftEnd(shiftStart, item.Shift);
+                    AttendanceTimingService.GetShiftEnd(
+                        shiftStart.Value,
+                        item.Shift.StartTime,
+                        item.Shift.EndTime);
 
                 if (localNow > shiftEnd)
                 {

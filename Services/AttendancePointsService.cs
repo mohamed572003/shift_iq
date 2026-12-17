@@ -14,6 +14,7 @@ namespace ShiftIQ.API.Services
             _db = db;
         }
 
+        public const int EarlyPoints = 15;
         public const int OnTimePoints = 10;
         public const int LatePoints = -5;
         public const int AbsentPoints = -10;
@@ -23,6 +24,21 @@ namespace ShiftIQ.API.Services
         public const string Green = "Green";
         public const string Red = "Red";
         public const string Black = "Black";
+
+        // Central attendance points rules
+        public static (int GreenPoints, int RedPoints)
+            GetAttendancePoints(string status)
+        {
+            return status switch
+            {
+                "Early" => (EarlyPoints, 0),
+                "On Time" => (OnTimePoints, 0),
+                "Late" => (0, LatePoints),
+
+                _ => throw new ArgumentException(
+                    $"Unsupported attendance status: {status}")
+            };
+        }
 
         public async Task<bool> AddMissingCheckoutPointsAsync(
             int employeeId, int attendanceId)
@@ -44,37 +60,34 @@ namespace ShiftIQ.API.Services
             if (attendance.CheckOutAt != null)
                 return false;
 
-            var shift = attendance.ShiftAssignment.Shift;
-
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
-                "Egypt Standard Time");
+            var assignment = attendance.ShiftAssignment;
+            var shift = assignment.Shift;
 
             var now = DateTime.UtcNow;
 
-            var localNow = TimeZoneInfo.ConvertTimeFromUtc(
-                now, timeZone);
+            var localNow =
+                AttendanceTimingService.ToLocal(now);
 
-            var localCheckIn = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.SpecifyKind(
-                    attendance.CheckInAt, DateTimeKind.Utc),
-                timeZone);
+            var localCheckIn =
+                AttendanceTimingService.ToLocal(
+                    attendance.CheckInAt);
 
             var shiftStart =
-                localCheckIn.Date.Add(shift.StartTime);
+                AttendanceTimingService.FindShiftStart(
+                    localCheckIn,
+                    shift.StartTime,
+                    shift.EndTime,
+                    assignment.EffectiveFrom,
+                    assignment.EffectiveTo);
 
-            if (shift.StartTime > shift.EndTime &&
-                localCheckIn.TimeOfDay <= shift.EndTime)
-            {
-                shiftStart = shiftStart.AddDays(-1);
-            }
+            if (!shiftStart.HasValue)
+                return false;
 
             var shiftEnd =
-                shiftStart.Date.Add(shift.EndTime);
-
-            if (shift.StartTime > shift.EndTime)
-            {
-                shiftEnd = shiftEnd.AddDays(1);
-            }
+                AttendanceTimingService.GetShiftEnd(
+                    shiftStart.Value,
+                    shift.StartTime,
+                    shift.EndTime);
 
             if (localNow <= shiftEnd)
                 return false;
@@ -151,7 +164,8 @@ namespace ShiftIQ.API.Services
                     p.TransactionType == "Attendance");
 
             if (hasOriginalTransaction &&
-                (attendance.Status == "On Time" ||
+                (attendance.Status == "Early" ||
+                 attendance.Status == "On Time" ||
                  attendance.Status == "Late"))
             {
                 // Current balance for each color
@@ -164,15 +178,14 @@ namespace ShiftIQ.API.Services
                     .Sum(p => p.Points);
 
                 // Correct balance based on attendance status
+                var correctPoints =
+                    GetAttendancePoints(attendance.Status);
+
                 int correctGreenPoints =
-                    attendance.Status == "On Time"
-                        ? OnTimePoints
-                        : 0;
+                    correctPoints.GreenPoints;
 
                 int correctRedPoints =
-                    attendance.Status == "Late"
-                        ? LatePoints
-                        : 0;
+                    correctPoints.RedPoints;
 
                 // Calculate each color independently
                 int greenDifference =

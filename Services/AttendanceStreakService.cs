@@ -12,7 +12,9 @@ namespace ShiftIQ.API.Services
         private readonly IConfiguration _configuration;
 
         public const int BonusEvery = 5;
-        public const int BonusPoints = 20;
+
+        public const int BonusPoints =
+            AttendancePointsService.StreakBonusPoints;
 
         public record StreakDay(
             string Date,
@@ -32,13 +34,8 @@ namespace ShiftIQ.API.Services
         private static DateTime GetFirstEligibleDay(
             DateTime startDateUtc)
         {
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
-                "Egypt Standard Time");
-
-            var localStart = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.SpecifyKind(
-                    startDateUtc, DateTimeKind.Utc),
-                timeZone);
+            var localStart =
+                AttendanceTimingService.ToLocal(startDateUtc);
 
             return localStart.TimeOfDay == TimeSpan.Zero
                 ? localStart.Date
@@ -93,11 +90,9 @@ namespace ShiftIQ.API.Services
                 throw new InvalidOperationException(
                     "Company is inactive or not found.");
 
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
-                "Egypt Standard Time");
-
-            var localNow = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.UtcNow, timeZone);
+            var localNow =
+                AttendanceTimingService.ToLocal(
+                    DateTime.UtcNow);
 
             var today = localNow.Date;
             var recentStart = today.AddDays(-6);
@@ -123,38 +118,42 @@ namespace ShiftIQ.API.Services
                     a.ShiftAssignmentId,
                     a.CheckInAt,
                     a.Status,
+
                     a.ShiftAssignment.Shift.StartTime,
-                    a.ShiftAssignment.Shift.EndTime
+                    a.ShiftAssignment.Shift.EndTime,
+
+                    a.ShiftAssignment.EffectiveFrom,
+                    a.ShiftAssignment.EffectiveTo
                 })
                 .ToListAsync();
 
+            // Resolve the actual shift date,
+            // including early and overnight check-ins.
             var attendanceDays = attendances
                 .Select(a =>
                 {
                     var localCheckIn =
-                        TimeZoneInfo.ConvertTimeFromUtc(
-                            DateTime.SpecifyKind(
-                                a.CheckInAt,
-                                DateTimeKind.Utc),
-                            timeZone);
+                        AttendanceTimingService.ToLocal(
+                            a.CheckInAt);
 
-                    var date = localCheckIn.Date;
-
-                    if (a.StartTime > a.EndTime &&
-                        localCheckIn.TimeOfDay <= a.EndTime)
-                    {
-                        date = date.AddDays(-1);
-                    }
+                    var shiftStart =
+                        AttendanceTimingService.FindShiftStart(
+                            localCheckIn,
+                            a.StartTime,
+                            a.EndTime,
+                            a.EffectiveFrom,
+                            a.EffectiveTo);
 
                     return new
                     {
                         a.ShiftAssignmentId,
-                        Date = date,
+                        Date = shiftStart?.Date,
                         a.Status
                     };
                 })
+                .Where(a => a.Date.HasValue)
                 .ToLookup(a =>
-                    (a.ShiftAssignmentId, a.Date));
+                    (a.ShiftAssignmentId, a.Date!.Value));
 
             var leaves = await _db.LeaveRequests
                 .AsNoTracking()
@@ -195,7 +194,6 @@ namespace ShiftIQ.API.Services
                  date = date.AddDays(1))
             {
                 // Weekly day off
-
                 if (!rules.IsWorkingDay(date.DayOfWeek))
                 {
                     AddRecentDay(date, false, "Day Off");
@@ -203,7 +201,6 @@ namespace ShiftIQ.API.Services
                 }
 
                 // Approved leave
-
                 bool hasLeave = leaves.Any(l =>
                     l.StartDate.Date <= date &&
                     l.EndDate.Date >= date);
@@ -215,7 +212,6 @@ namespace ShiftIQ.API.Services
                 }
 
                 // Assigned shifts
-
                 var dailyAssignments = assignments
                     .Where(a =>
                         a.EffectiveFrom.Date <= date &&
@@ -233,28 +229,45 @@ namespace ShiftIQ.API.Services
                 bool hasAbsence = false;
                 bool pendingDay = false;
 
+                bool allEarly = true;
+
                 foreach (var assignment in dailyAssignments)
                 {
                     var records = attendanceDays[
                         (assignment.AssignmentId, date)];
 
+                    // Late attendance breaks the streak.
                     if (records.Any(a => a.Status == "Late"))
                     {
                         hasLate = true;
+                        allEarly = false;
                         continue;
                     }
 
-                    if (records.Any(a => a.Status == "On Time"))
+                    // Both Early and On Time keep the streak.
+                    if (records.Any(a =>
+                        AttendanceTimingService
+                            .IsSuccessfulAttendance(a.Status)))
+                    {
+                        if (records.Any(a =>
+                            a.Status == "On Time"))
+                        {
+                            allEarly = false;
+                        }
+
                         continue;
+                    }
+
+                    allEarly = false;
+
+                    var shiftStart =
+                        date.Add(assignment.Shift.StartTime);
 
                     var shiftEnd =
-                        date.Add(assignment.Shift.EndTime);
-
-                    if (assignment.Shift.StartTime >
-                        assignment.Shift.EndTime)
-                    {
-                        shiftEnd = shiftEnd.AddDays(1);
-                    }
+                        AttendanceTimingService.GetShiftEnd(
+                            shiftStart,
+                            assignment.Shift.StartTime,
+                            assignment.Shift.EndTime);
 
                     if (localNow <= shiftEnd)
                     {
@@ -267,7 +280,6 @@ namespace ShiftIQ.API.Services
                 }
 
                 // Failed attendance day
-
                 if (hasLate || hasAbsence)
                 {
                     AddRecentDay(
@@ -283,7 +295,6 @@ namespace ShiftIQ.API.Services
                 }
 
                 // Shift has not ended yet
-
                 else if (pendingDay)
                 {
                     AddRecentDay(date, false, "Pending");
@@ -292,10 +303,16 @@ namespace ShiftIQ.API.Services
                 }
 
                 // Successful attendance day
-
                 else
                 {
-                    AddRecentDay(date, true, "On Time");
+                    string dayStatus = allEarly
+                        ? "Early"
+                        : "On Time";
+
+                    AddRecentDay(
+                        date,
+                        true,
+                        dayStatus);
 
                     if (streakPending)
                         continue;
@@ -356,7 +373,8 @@ namespace ShiftIQ.API.Services
                 await _db.PointTransactions
                     .Where(p =>
                         p.EmployeeId == employeeId &&
-                        p.PointColor == "Green" &&
+                        p.PointColor ==
+                            AttendancePointsService.Green &&
                         p.TransactionType == "StreakBonus" &&
                         p.Reason.StartsWith(prefix))
                     .ToListAsync();
@@ -394,7 +412,10 @@ namespace ShiftIQ.API.Services
                     {
                         EmployeeId = employeeId,
                         Points = difference,
-                        PointColor = "Green",
+
+                        PointColor =
+                            AttendancePointsService.Green,
+
                         TransactionType = "StreakBonus",
                         Reason = reason,
                         CreatedAt = DateTime.UtcNow

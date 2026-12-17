@@ -86,6 +86,22 @@ namespace ShiftIQ.API.Controllers
                         companyId);
         }
 
+        // Resolve the correct shift occurrence
+        private static DateTime? ResolveShiftStart(
+            DateTime checkInUtc,
+            ShiftAssignment assignment)
+        {
+            var localCheckIn =
+                AttendanceTimingService.ToLocal(checkInUtc);
+
+            return AttendanceTimingService.FindShiftStart(
+                localCheckIn,
+                assignment.Shift.StartTime,
+                assignment.Shift.EndTime,
+                assignment.EffectiveFrom,
+                assignment.EffectiveTo);
+        }
+
         // Create correction request
         [HttpPost]
         public async Task<IActionResult> CreateCorrection(
@@ -109,6 +125,23 @@ namespace ShiftIQ.API.Controllers
                     "At least one correction time is required.");
             }
 
+            var now = DateTime.UtcNow;
+
+            // Reject future correction times
+            if ((request.RequestedCheckIn.HasValue &&
+                 request.RequestedCheckIn.Value.UtcDateTime > now)
+                ||
+                (request.RequestedCheckOut.HasValue &&
+                 request.RequestedCheckOut.Value.UtcDateTime > now))
+            {
+                return BadRequest(new
+                {
+                    message =
+                        "Correction times cannot be in the future.",
+                    errorCode = "FUTURE_CORRECTION_TIME"
+                });
+            }
+
             var companyId = GetCompanyId();
 
             var attendance = await _context.Attendances
@@ -130,13 +163,16 @@ namespace ShiftIQ.API.Controllers
             {
                 EmployeeId = employeeId.Value,
                 AttendanceId = request.AttendanceId,
+
                 RequestedCheckIn =
                     request.RequestedCheckIn?.UtcDateTime,
+
                 RequestedCheckOut =
                     request.RequestedCheckOut?.UtcDateTime,
+
                 Reason = request.Reason,
                 Status = "Pending",
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = now
             };
 
             _context.AttendanceCorrections.Add(correction);
@@ -269,7 +305,8 @@ namespace ShiftIQ.API.Controllers
             }
 
             var attendance = correction.Attendance;
-            var shift = attendance.ShiftAssignment.Shift;
+            var assignment = attendance.ShiftAssignment;
+            var shift = assignment.Shift;
 
             var rules = await _rulesService.GetAsync(
                 shift.CompanyId);
@@ -283,74 +320,192 @@ namespace ShiftIQ.API.Controllers
                 });
             }
 
-            var egyptTimeZone =
-                TimeZoneInfo.FindSystemTimeZoneById(
-                    "Egypt Standard Time");
+            var now = DateTime.UtcNow;
 
-            DateTime ConvertToUtc(DateTime dateTime)
-            {
-                return DateTime.SpecifyKind(
-                    dateTime, DateTimeKind.Utc);
-            }
+            var originalCheckInUtc =
+                DateTime.SpecifyKind(
+                    attendance.CheckInAt,
+                    DateTimeKind.Utc);
 
             var newCheckInUtc =
                 correction.RequestedCheckIn.HasValue
-                    ? ConvertToUtc(
-                        correction.RequestedCheckIn.Value)
-                    : DateTime.SpecifyKind(
-                        attendance.CheckInAt,
-                        DateTimeKind.Utc);
+                    ? DateTime.SpecifyKind(
+                        correction.RequestedCheckIn.Value,
+                        DateTimeKind.Utc)
+                    : originalCheckInUtc;
 
             DateTime? newCheckOutUtc =
                 correction.RequestedCheckOut.HasValue
-                    ? ConvertToUtc(
-                        correction.RequestedCheckOut.Value)
+                    ? DateTime.SpecifyKind(
+                        correction.RequestedCheckOut.Value,
+                        DateTimeKind.Utc)
                     : attendance.CheckOutAt.HasValue
                         ? DateTime.SpecifyKind(
                             attendance.CheckOutAt.Value,
                             DateTimeKind.Utc)
                         : null;
 
+            // Reject future attendance times
+            if (newCheckInUtc > now ||
+                (newCheckOutUtc.HasValue &&
+                 newCheckOutUtc.Value > now))
+            {
+                return BadRequest(new
+                {
+                    message =
+                        "Attendance times cannot be in the future.",
+                    errorCode = "FUTURE_CORRECTION_TIME"
+                });
+            }
+
+            // Check-out must be after check-in
             if (newCheckOutUtc.HasValue &&
                 newCheckOutUtc.Value <= newCheckInUtc)
             {
-                return BadRequest(
-                    "Check-out must be after check-in.");
+                return BadRequest(new
+                {
+                    message =
+                        "Check-out must be after check-in.",
+                    errorCode = "INVALID_CHECKOUT_TIME"
+                });
             }
 
-            // Recalculate attendance status
+            // Resolve the original shift occurrence
+            var originalShiftStart =
+                ResolveShiftStart(
+                    originalCheckInUtc,
+                    assignment);
+
+            if (!originalShiftStart.HasValue)
+            {
+                return Conflict(new
+                {
+                    message =
+                        "Original attendance does not match the current shift configuration.",
+                    errorCode = "SHIFT_REVIEW_REQUIRED"
+                });
+            }
+
+            // Resolve the corrected shift occurrence
+            var correctedShiftStart =
+                ResolveShiftStart(
+                    newCheckInUtc,
+                    assignment);
+
+            if (!correctedShiftStart.HasValue)
+            {
+                return BadRequest(new
+                {
+                    message =
+                        "Corrected check-in is outside the allowed shift window.",
+                    errorCode = "INVALID_CHECKIN_TIME"
+                });
+            }
+
+            // Prevent moving attendance to another shift date
+            if (correctedShiftStart.Value !=
+                originalShiftStart.Value)
+            {
+                return BadRequest(new
+                {
+                    message =
+                        "Correction must belong to the original shift occurrence.",
+                    errorCode = "SHIFT_DATE_MISMATCH"
+                });
+            }
+
+            // Validate the corrected checkout window
+            if (newCheckOutUtc.HasValue &&
+                (correction.RequestedCheckOut.HasValue ||
+                 correction.RequestedCheckIn.HasValue))
+            {
+                var localCheckOut =
+                    AttendanceTimingService.ToLocal(
+                        newCheckOutUtc.Value);
+
+                if (localCheckOut >=
+                    correctedShiftStart.Value.AddDays(1))
+                {
+                    return BadRequest(new
+                    {
+                        message =
+                            "Corrected check-out is outside the allowed attendance period.",
+                        errorCode = "INVALID_CHECKOUT_TIME"
+                    });
+                }
+            }
+
+            // Prevent duplicate attendance for the same shift
             if (correction.RequestedCheckIn.HasValue)
             {
-                var localCheckIn =
-                    TimeZoneInfo.ConvertTimeFromUtc(
-                        newCheckInUtc, egyptTimeZone);
+                var shiftEnd =
+                    AttendanceTimingService.GetShiftEnd(
+                        correctedShiftStart.Value,
+                        shift.StartTime,
+                        shift.EndTime);
 
-                var shiftStart =
-                    localCheckIn.Date.Add(shift.StartTime);
+                var searchStartUtc =
+                    DateTime.SpecifyKind(
+                        correctedShiftStart.Value.Date.AddDays(-2),
+                        DateTimeKind.Utc);
 
-                if (shift.StartTime > shift.EndTime &&
-                    localCheckIn.TimeOfDay <= shift.EndTime)
+                var searchEndUtc =
+                    DateTime.SpecifyKind(
+                        shiftEnd.Date.AddDays(2),
+                        DateTimeKind.Utc);
+
+                var otherCheckIns =
+                    await _context.Attendances
+                        .AsNoTracking()
+                        .Where(a =>
+                            a.ShiftAssignmentId ==
+                                attendance.ShiftAssignmentId &&
+                            a.AttendanceId !=
+                                attendance.AttendanceId &&
+                            a.CheckInAt >= searchStartUtc &&
+                            a.CheckInAt < searchEndUtc)
+                        .Select(a => a.CheckInAt)
+                        .ToListAsync();
+
+                bool duplicateExists =
+                    otherCheckIns.Any(checkIn =>
+                        ResolveShiftStart(
+                            checkIn,
+                            assignment) ==
+                        correctedShiftStart.Value);
+
+                if (duplicateExists)
                 {
-                    shiftStart = shiftStart.AddDays(-1);
+                    return Conflict(new
+                    {
+                        message =
+                            "Another attendance record already exists for this shift.",
+                        errorCode = "DUPLICATE_CHECKIN"
+                    });
                 }
 
-                var allowedTime = shiftStart.AddMinutes(
-                    rules.GracePeriodMinutes);
+                // Recalculate Early, On Time or Late
+                var localCheckIn =
+                    AttendanceTimingService.ToLocal(
+                        newCheckInUtc);
 
                 attendance.Status =
-                    localCheckIn > allowedTime
-                        ? "Late"
-                        : "On Time";
+                    AttendanceTimingService.GetAttendanceStatus(
+                        localCheckIn,
+                        correctedShiftStart.Value,
+                        rules.GracePeriodMinutes);
             }
 
+            // Update attendance
             attendance.CheckInAt = newCheckInUtc;
             attendance.CheckOutAt = newCheckOutUtc;
 
+            // Approve correction
             correction.Status = "Approved";
 
             // Reviewer identity comes from JWT
             correction.ReviewedBy = reviewerId.Value;
-            correction.ReviewedAt = DateTime.UtcNow;
+            correction.ReviewedAt = now;
             correction.DecisionNote = request.DecisionNote;
 
             // Recalculate attendance points
@@ -359,6 +514,7 @@ namespace ShiftIQ.API.Controllers
 
             await _context.SaveChangesAsync();
 
+            // Commit attendance, correction and points together
             await transaction.CommitAsync();
 
             return Ok(new

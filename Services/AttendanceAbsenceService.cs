@@ -32,16 +32,13 @@ namespace ShiftIQ.API.Services
             if (rules == null)
                 return 0;
 
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(
-                "Egypt Standard Time");
+            var localNow =
+                AttendanceTimingService.ToLocal(
+                    DateTime.UtcNow);
 
-            var localNow = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.UtcNow, timeZone);
-
-            var localStart = TimeZoneInfo.ConvertTimeFromUtc(
-                DateTime.SpecifyKind(
-                    startDateUtc, DateTimeKind.Utc),
-                timeZone);
+            var localStart =
+                AttendanceTimingService.ToLocal(
+                    startDateUtc);
 
             var firstEligibleDay = localStart.Date;
 
@@ -68,34 +65,56 @@ namespace ShiftIQ.API.Services
                 {
                     a.ShiftAssignmentId,
                     a.CheckInAt,
+
                     a.ShiftAssignment.Shift.StartTime,
-                    a.ShiftAssignment.Shift.EndTime
+                    a.ShiftAssignment.Shift.EndTime,
+
+                    a.ShiftAssignment.EffectiveFrom,
+                    a.ShiftAssignment.EffectiveTo
                 })
                 .ToListAsync();
 
+            // Resolve the correct shift date,
+            // including early and overnight check-ins.
             var attendanceDays = attendances
                 .Select(a =>
                 {
                     var localCheckIn =
-                        TimeZoneInfo.ConvertTimeFromUtc(
-                            DateTime.SpecifyKind(
-                                a.CheckInAt,
-                                DateTimeKind.Utc),
-                            timeZone);
+                        AttendanceTimingService.ToLocal(
+                            a.CheckInAt);
 
-                    var date = localCheckIn.Date;
+                    var shiftStart =
+                        AttendanceTimingService.FindShiftStart(
+                            localCheckIn,
+                            a.StartTime,
+                            a.EndTime,
+                            a.EffectiveFrom,
+                            a.EffectiveTo);
 
-                    if (a.StartTime > a.EndTime &&
-                        localCheckIn.TimeOfDay <= a.EndTime)
+                    return new
                     {
-                        date = date.AddDays(-1);
-                    }
-
-                    return (
                         a.ShiftAssignmentId,
-                        Date: date);
+                        Date = shiftStart?.Date
+                    };
                 })
+                .Where(a => a.Date.HasValue)
+                .Select(a => (
+                    a.ShiftAssignmentId,
+                    Date: a.Date!.Value))
                 .ToHashSet();
+
+            // Avoid changing absence balances when historical
+            // attendance cannot be matched to its shift.
+            bool hasUnresolvedAttendance = attendances.Any(a =>
+                !AttendanceTimingService.FindShiftStart(
+                    AttendanceTimingService.ToLocal(a.CheckInAt),
+                    a.StartTime,
+                    a.EndTime,
+                    a.EffectiveFrom,
+                    a.EffectiveTo).HasValue);
+
+            if (hasUnresolvedAttendance)
+                return 0;
 
             var leaves = await _db.LeaveRequests
                 .AsNoTracking()
@@ -139,21 +158,22 @@ namespace ShiftIQ.API.Services
 
                 foreach (var assignment in dailyAssignments)
                 {
+                    // Any valid attendance prevents
+                    // a full-day absence penalty.
                     if (attendanceDays.Contains(
                         (assignment.AssignmentId, date)))
                     {
                         hasAttendance = true;
                     }
 
-                    var shiftEnd =
-                        date.Add(assignment.Shift.EndTime);
+                    var shiftStart =
+                        date.Add(assignment.Shift.StartTime);
 
-                    // Overnight shift
-                    if (assignment.Shift.StartTime >
-                        assignment.Shift.EndTime)
-                    {
-                        shiftEnd = shiftEnd.AddDays(1);
-                    }
+                    var shiftEnd =
+                        AttendanceTimingService.GetShiftEnd(
+                            shiftStart,
+                            assignment.Shift.StartTime,
+                            assignment.Shift.EndTime);
 
                     if (localNow <= shiftEnd)
                     {
@@ -173,7 +193,8 @@ namespace ShiftIQ.API.Services
                 await _db.PointTransactions
                     .Where(p =>
                         p.EmployeeId == employeeId &&
-                        p.PointColor == "Black" &&
+                        p.PointColor ==
+                            AttendancePointsService.Black &&
                         p.TransactionType == "Absence" &&
                         p.Reason.StartsWith(prefix))
                     .ToListAsync();
@@ -203,6 +224,7 @@ namespace ShiftIQ.API.Services
                 int difference =
                     expectedPoints - existingPoints;
 
+                // Prevent duplicate point deductions
                 if (difference == 0)
                     continue;
 
@@ -210,8 +232,12 @@ namespace ShiftIQ.API.Services
                     new PointTransaction
                     {
                         EmployeeId = employeeId,
+
                         Points = difference,
-                        PointColor = "Black",
+
+                        PointColor =
+                            AttendancePointsService.Black,
+
                         TransactionType = "Absence",
                         Reason = reason,
                         CreatedAt = DateTime.UtcNow
