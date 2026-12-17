@@ -79,7 +79,10 @@ builder.Services.AddOpenApi(options =>
     });
 });
 
-builder.Services.AddControllers();
+builder.Services.AddScoped<ShiftService>();
+builder.Services.AddScoped<ShiftAssignmentService>();
+builder.Services.AddControllers(options =>
+    options.Filters.Add<ShiftIQ.API.Controllers.ShiftScopeFilter>());
 
 // Frontend CORS
 builder.Services.AddCors(options =>
@@ -250,6 +253,17 @@ if (frontendIntegrationEnabled)
         "POST /api/attendance/check-out",
         "GET /api/attendance/history",
 
+        "GET /api/reports/attendance",
+        "GET /api/reports/attendance/export",
+        "GET /api/branches", "POST /api/branches",
+        "GET /api/branches/{id}", "PUT /api/branches/{id}", "DELETE /api/branches/{id}",
+        "GET /api/departments", "POST /api/departments",
+        "GET /api/departments/{id}", "PUT /api/departments/{id}", "DELETE /api/departments/{id}",
+        "GET /api/shifts", "POST /api/shifts",
+        "GET /api/shifts/{id}", "PUT /api/shifts/{id}", "DELETE /api/shifts/{id}",
+        "GET /api/shiftassignments", "POST /api/shiftassignments",
+        "GET /api/shiftassignments/employee/{id}", "PUT /api/shiftassignments/{id}/end",
+
         "GET /api/companies",
         "POST /api/companies",
         "GET /api/companies/{id}",
@@ -276,21 +290,20 @@ if (frontendIntegrationEnabled)
             ].ToString();
         }
 
-        // Match only the company ID segment. Controller authorization still applies.
-        const string companyPrefix = "/api/companies/";
-        if (path.StartsWith(companyPrefix, StringComparison.OrdinalIgnoreCase))
+        // Only positive integer path segments can match the {id} placeholders.
+        var parts = path.Split('/');
+        for (var i = 3; i < parts.Length; i++)
         {
-            var parts = path.Split('/');
-            if (!int.TryParse(parts[3], out int companyId) || companyId <= 0)
+            if (parts[i].Contains('{') || parts[i].Contains('}'))
             {
-                path = string.Empty;
+                parts[i] = "invalid";
             }
-            else
+            else if (int.TryParse(parts[i], out var id) && id > 0)
             {
-                parts[3] = "{id}";
-                path = string.Join("/", parts);
+                parts[i] = "{id}";
             }
         }
+        path = string.Join("/", parts);
 
         var endpoint = $"{method} {path}";
 
