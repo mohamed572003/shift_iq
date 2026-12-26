@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using Microsoft.AspNetCore.Hosting;
@@ -10,6 +10,8 @@ using System.Data;
 using ShiftIQ.API.Services;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace shiftIQ.API.Controllers
 {
@@ -20,6 +22,7 @@ namespace shiftIQ.API.Controllers
     {
         private readonly AppDbContext _db;
         private readonly IWebHostEnvironment _env;
+        private readonly IConfiguration _configuration;
         private readonly AttendancePointsService _pointsService;
         private readonly AttendanceRulesService _rulesService;
 
@@ -29,11 +32,13 @@ namespace shiftIQ.API.Controllers
         public AttendanceController(
             AppDbContext db,
             IWebHostEnvironment env,
+            IConfiguration configuration,
             AttendancePointsService pointsService,
             AttendanceRulesService rulesService)
         {
             _db = db;
             _env = env;
+            _configuration = configuration;
             _pointsService = pointsService;
             _rulesService = rulesService;
         }
@@ -187,10 +192,6 @@ namespace shiftIQ.API.Controllers
         public async Task<IActionResult> CheckIn(
             [FromBody] CheckInRequest request)
         {
-            // Demo endpoints must not run in production
-            if (!_env.IsDevelopment())
-                return NotFound();
-
             var employeeId = await GetCurrentEmployeeIdAsync();
 
             if (!employeeId.HasValue)
@@ -209,24 +210,6 @@ namespace shiftIQ.API.Controllers
 
             var now = DateTime.UtcNow;
             var localNow = ToLocal(now);
-
-            // Temporary QR validation
-            if (request.QrToken != "TEST-QR-001")
-            {
-                return Unauthorized(new
-                {
-                    message = "Invalid QR token."
-                });
-            }
-
-            // Temporary device validation
-            if (request.DeviceId != "TEST-DEVICE-001")
-            {
-                return Unauthorized(new
-                {
-                    message = "Device is not trusted."
-                });
-            }
 
             if (!request.Latitude.HasValue ||
                 !request.Longitude.HasValue ||
@@ -295,6 +278,38 @@ namespace shiftIQ.API.Controllers
                         message =
                             "Employee, shift or branch is invalid."
                     });
+                }
+
+                if (_env.IsDevelopment())
+                {
+                    // The local integration fixture has no registered devices.
+                    if (request.QrToken != "TEST-QR-001" ||
+                        request.DeviceId != "TEST-DEVICE-001")
+                        return Unauthorized(new { message = "Invalid QR or device." });
+                }
+                else
+                {
+                    // A branch without a configured verifier cannot accept check-ins.
+                    var expected = _configuration[
+                        $"Attendance:BranchQrHashes:{companyId}:{data.Branch.BranchId}"];
+                    if (string.IsNullOrWhiteSpace(expected) ||
+                        request.QrToken.Length > 256 ||
+                        request.DeviceId.Length > 255)
+                        return Forbid();
+
+                    var actual = Convert.ToHexString(SHA256.HashData(
+                        Encoding.UTF8.GetBytes(request.QrToken)));
+                    if (!CryptographicOperations.FixedTimeEquals(
+                        Encoding.ASCII.GetBytes(actual), Encoding.ASCII.GetBytes(expected)))
+                        return Forbid();
+
+                    var devices = await _db.TrustedDevices.AsNoTracking()
+                        .Where(d => d.EmployeeId == employeeId.Value && d.IsTrusted &&
+                                    d.DeviceIdentifier == request.DeviceId)
+                        .Select(d => d.DeviceIdentifier)
+                        .ToListAsync();
+                    if (!devices.Contains(request.DeviceId, StringComparer.Ordinal))
+                        return Forbid();
                 }
 
                 // Get dynamic company attendance rules
@@ -487,9 +502,6 @@ namespace shiftIQ.API.Controllers
         public async Task<IActionResult> CheckOut(
             [FromBody] CheckOutRequest request)
         {
-            if (!_env.IsDevelopment())
-                return NotFound();
-
             var employeeId = await GetCurrentEmployeeIdAsync();
 
             if (!employeeId.HasValue)
@@ -593,9 +605,6 @@ namespace shiftIQ.API.Controllers
         [HttpGet("history")]
         public async Task<IActionResult> GetAttendanceHistory()
         {
-            if (!_env.IsDevelopment())
-                return NotFound();
-
             var employeeId = await GetCurrentEmployeeIdAsync();
 
             if (!employeeId.HasValue)
@@ -616,9 +625,6 @@ namespace shiftIQ.API.Controllers
         [HttpGet("missing-checkouts")]
         public async Task<IActionResult> GetMissingCheckouts()
         {
-            if (!_env.IsDevelopment())
-                return NotFound();
-
             var employeeId = await GetCurrentEmployeeIdAsync();
 
             if (!employeeId.HasValue)
@@ -673,9 +679,6 @@ namespace shiftIQ.API.Controllers
         public async Task<IActionResult> GetAttendance(
             int shiftAssignmentId)
         {
-            if (!_env.IsDevelopment())
-                return NotFound();
-
             var employeeId = await GetCurrentEmployeeIdAsync();
 
             if (!employeeId.HasValue)
